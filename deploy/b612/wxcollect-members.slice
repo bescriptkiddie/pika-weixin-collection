@@ -1,0 +1,11 @@
+[Unit]
+Description=Resource slice for WeChat collector member workers
+
+[Slice]
+MemoryAccounting=true
+CPUAccounting=true
+TasksAccounting=true
+MemoryHigh=900M
+MemoryMax=1200M
+CPUQuota=150%
+TasksMax=512

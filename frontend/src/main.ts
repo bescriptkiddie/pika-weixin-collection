@@ -8,7 +8,9 @@ import { createPinia } from 'pinia'
 import piniaPluginPersistedstate from 'pinia-plugin-persistedstate'
 import router from './router'
 import App from './App.vue'
+import { isHosted, watchSession } from '@/site/session'
 import './style.css'
+import './styles/site.css'
 import './styles/feed-theme-presets.css'
 import './styles/demo-index-feed.css'
 
@@ -21,9 +23,10 @@ pinia.use(piniaPluginPersistedstate)
 const app = createApp(App)
 app.use(pinia)   // 注册状态管理
 app.use(router)  // 注册路由
-app.mount('#app') // 挂载到 index.html 中的 <div id="app">
+watchSession()
+router.isReady().then(() => app.mount('#app')) // 挂载到 index.html 中的 <div id="app">
 
-if ('serviceWorker' in navigator && import.meta.env.PROD) {
+if (!isHosted && import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {})
   })

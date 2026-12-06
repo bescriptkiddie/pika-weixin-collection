@@ -1,0 +1,35 @@
+[Unit]
+Description=WeChat collection worker for %i
+Requires=wxcollect-member@%i.socket
+After=network.target wxcollect-member@%i.socket
+ConditionPathExists=/run/systemd/system/wxcollect-member@%i.service.d/identity.conf
+
+[Service]
+# The provisioner sets the member's dedicated User and Group in a root-owned drop-in.
+# Fail closed if an instance is started without that drop-in.
+# Note: Do not set NoNewPrivileges=true here; Ubuntu's AppArmor userns profile
+# (/etc/apparmor.d/chrome) requires profile transition so headless Chrome can run
+# inside its own sandbox during member WeChat QR login, matching wxcollect.service.
+Slice=wxcollect-members.slice
+User=wxcollect-unprovisioned
+Group=wxcollect-unprovisioned
+UMask=0027
+WorkingDirectory=/opt/wxcollect/backend
+Environment=PATH=/opt/wxcollect/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/var/lib/wxcollect
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=WXCOLLECT_ACCOUNT=%i
+Environment=WXCOLLECT_AUDIT_DB=/var/lib/wxcollect-audit/%i/monitor.sqlite3
+ExecStart=/opt/wxcollect/venv/bin/uvicorn server:app --fd 3 --no-access-log
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=15
+MemoryHigh=500M
+MemoryMax=700M
+TasksMax=192
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+BindPaths=/var/lib/wxcollect-members/%i/home:/var/lib/wxcollect
+ReadWritePaths=/var/lib/wxcollect /var/lib/wxcollect-audit/%i -/run/wxcollect-qr
+InaccessiblePaths=-/var/lib/wxcollect-identity -/run/wxcollect-workers

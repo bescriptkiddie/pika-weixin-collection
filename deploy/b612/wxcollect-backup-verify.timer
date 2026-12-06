@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly restore verification timer for WeChat collector backups
+
+[Timer]
+OnCalendar=Sun *-*-* 04:05:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=wxcollect-backup-verify.service
+
+[Install]
+WantedBy=timers.target

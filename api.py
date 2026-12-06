@@ -12,15 +12,23 @@
 """
 
 import json
+import os
+import sys
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+try:
+    from audit import Audit, brief_articles, has_body, safe_log
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "deploy" / "b612"))
+    from audit import Audit, brief_articles, has_body, safe_log
+
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 # ── 数据目录和文件路径 ──────────────────────────────────────────────────────────
 # 所有持久化数据都存放在项目根目录的 data/ 文件夹下
@@ -30,10 +38,16 @@ MESSAGE_INFO_FILE = DATA_DIR / "message_info.json"  # 每个公众号的文章�
 COVERS_DIR        = DATA_DIR / "covers"             # 封面图存放目录（{article_id}.jpg）
 LOGS_FILE         = DATA_DIR / "operation_logs.jsonl"  # 操作日志（每行一条 JSON）
 SCHEDULE_FILE     = DATA_DIR / "crawl_schedule.json"
+CREDENTIALS_FILE  = DATA_DIR / "credentials.json"      # 多套微信凭证档案（激活的那套镜像进 id_info.json）
+POLICY_FILE       = DATA_DIR / "crawl_policy.json"     # 请求节奏与限流熔断配置
+
+
+monitor = Audit(DATA_DIR, os.environ.get("WXCOLLECT_ACCOUNT", "local"))
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    monitor.initialize()
     _load_schedule_state()
     _ensure_scheduler_job()
     _scheduler.start()
@@ -45,6 +59,16 @@ async def lifespan(_app: FastAPI):
 
 # ── FastAPI 应用初始化 ──────────────────────────────────────────────────────────
 app = FastAPI(title="微信公众号聚合 API", version="1.0.0", lifespan=lifespan)
+
+@app.get("/api/monitor/activity")
+def monitor_activity(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+    return monitor.page("activity", offset, limit)
+
+
+@app.get("/api/monitor/subscriptions")
+def monitor_subscriptions(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+    return monitor.page("subscriptions", offset, limit)
+
 
 # 允许前端开发服务器（端口 5173）跨域调用本后端（端口 8000）
 app.add_middleware(
@@ -95,6 +119,212 @@ def _write_schedule_file(data: dict) -> None:
         json.dump(data, f, ensure_ascii=False, indent=4)
 
 
+# ── 多套凭证档案 ──────────────────────────────────────────────────────────────
+# credentials.json 保存多套微信公众平台凭证（每次扫码登录攒一套），
+# id_info.json 始终是「当前激活」那一套的镜像，爬取代码无需感知多套的存在。
+# 所有对外的 API 视图只暴露名称和时间，绝不返回 token/cookie。
+
+def _read_credentials_file() -> dict:
+    if not CREDENTIALS_FILE.exists():
+        return {}
+    try:
+        with open(CREDENTIALS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_credentials_file(data: dict) -> None:
+    with open(CREDENTIALS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def _load_credentials() -> dict:
+    """
+    读取多套凭证档案。
+    首次使用时（credentials.json 尚不存在或为空），把 id_info.json 里的
+    现有凭证迁移为「默认凭证」，保证老数据无缝接入。
+    """
+    data = _read_credentials_file()
+    profiles = data.get("profiles")
+    if isinstance(profiles, list) and profiles:
+        data.setdefault("active", profiles[0].get("name", ""))
+        return data
+    from src.utils.data_manager import data_manager
+    data_manager.reload("id_info")
+    token = str(data_manager.id_info.get("token", "")).strip()
+    cookie = str(data_manager.id_info.get("cookie", "")).strip()
+    if not token or not cookie:
+        return {"active": "", "profiles": []}
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    migrated = {
+        "active": "默认凭证",
+        "profiles": [{
+            "name": "默认凭证",
+            "token": token,
+            "cookie": cookie,
+            "added_at": now,
+            "last_used_at": now,
+            "source": "migrated",
+        }],
+    }
+    _write_credentials_file(migrated)
+    return migrated
+
+
+def _save_credential_profile(name: str, token: str, cookie: str, source: str) -> str:
+    """扫码成功后把凭证存成一套命名档案并设为激活。返回最终使用的档案名。"""
+    name = (name or "").strip() or f"凭证-{datetime.now().strftime('%m%d-%H%M')}"
+    data = _load_credentials()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    profiles = [p for p in data.get("profiles", []) if isinstance(p, dict)]
+    for p in profiles:
+        if p.get("name") == name:
+            p.update({"token": token, "cookie": cookie, "last_used_at": now, "source": source})
+            break
+    else:
+        profiles.append({"name": name, "token": token, "cookie": cookie,
+                         "added_at": now, "last_used_at": now, "source": source})
+    data["profiles"] = profiles
+    data["active"] = name
+    _write_credentials_file(data)
+    return name
+
+
+def _public_credentials() -> dict:
+    """凭证列表的脱敏视图：只含名称和时间，绝不返回 token/cookie。"""
+    data = _load_credentials()
+    active = str(data.get("active", ""))
+    profiles = []
+    for p in data.get("profiles", []):
+        if not isinstance(p, dict):
+            continue
+        profiles.append({
+            "name": str(p.get("name", "")),
+            "added_at": str(p.get("added_at", "")),
+            "last_used_at": str(p.get("last_used_at", "")),
+            "source": str(p.get("source", "")),
+            "active": p.get("name") == active,
+        })
+    return {"active": active, "profiles": profiles}
+
+
+def _activate_credential(name: str) -> dict:
+    """把指定凭证档案写入 id_info.json 并刷新内存，使其成为当前生效凭证。"""
+    data = _load_credentials()
+    target = None
+    for p in data.get("profiles", []):
+        if isinstance(p, dict) and p.get("name") == name:
+            target = p
+            break
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"凭证档案「{name}」不存在")
+    from src.utils.data_manager import data_manager
+    data_manager.id_info["token"] = str(target.get("token", ""))
+    data_manager.id_info["cookie"] = str(target.get("cookie", ""))
+    data_manager.write("id_info")
+    data_manager.reload("id_info")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    target["last_used_at"] = now
+    data["active"] = name
+    _write_credentials_file(data)
+    # 切换后凭证有效性未知，重置为「尚未检测」
+    _auth_state["valid"] = True
+    _auth_state["checked_at"] = ""
+    _auth_state["error"] = ""
+    _append_log(LOG_CREDENTIAL_SWITCH, f"已切换凭证档案：{name}", {"name": name})
+    return {"name": name, "activated_at": now}
+
+
+# ── 请求节奏与限流熔断 ────────────────────────────────────────────────────────
+# crawl_policy.json 控制爬取节奏：账号间/分页间的延迟（带随机抖动），
+# 以及触发微信 freq control 后的冷却期。冷却期内手动和定时爬取都会被拒绝，
+# 避免在风控窗口内反复请求加重处罚。
+
+_POLICY_DEFAULTS = {
+    "account_delay_seconds": 32.0,      # 每个公众号之间的基础延迟（多用户稳健防封默认值）
+    "page_delay_seconds": 11.0,         # 同一公众号翻页之间的基础延迟
+    "jitter_ratio": 0.6,                # 在基础延迟上随机上浮 0~60%
+    "freq_control_cooldown_hours": 8.0, # 触发频率限制后的冷却时长
+    "cooldown_until": "",               # 冷却截止时刻（系统维护，勿手改）
+}
+
+
+def _read_policy() -> dict:
+    data = {}
+    if POLICY_FILE.exists():
+        try:
+            with open(POLICY_FILE, encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                data = raw
+        except (json.JSONDecodeError, OSError):
+            data = {}
+    policy = dict(_POLICY_DEFAULTS)
+    for key in ("account_delay_seconds", "page_delay_seconds", "jitter_ratio", "freq_control_cooldown_hours"):
+        try:
+            policy[key] = float(data.get(key, policy[key]))
+        except (TypeError, ValueError):
+            pass
+    policy["cooldown_until"] = str(data.get("cooldown_until", ""))
+    return policy
+
+
+def _write_policy(policy: dict) -> None:
+    with open(POLICY_FILE, "w", encoding="utf-8") as f:
+        json.dump(policy, f, ensure_ascii=False, indent=2)
+
+
+def _policy_sleep(seconds: float, jitter_ratio: float) -> None:
+    """按策略睡眠：基础秒数 + 0~jitter_ratio 的随机上浮，避免固定节奏。"""
+    import random
+    import time
+    if seconds <= 0:
+        return
+    time.sleep(seconds * (1 + random.uniform(0, max(0.0, jitter_ratio))))
+
+
+def _cooldown_remaining_seconds(policy: dict) -> float:
+    """返回限流冷却剩余秒数；不在冷却中返回 0。"""
+    raw = str(policy.get("cooldown_until", "")).strip()
+    if not raw:
+        return 0.0
+    try:
+        until = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0.0
+    return max(0.0, (until - datetime.now()).total_seconds())
+
+
+def _is_freq_control_error(err_str: str) -> bool:
+    low = str(err_str).lower()
+    return "too fast" in low or "freq control" in low
+
+
+def _enter_freq_control_cooldown(policy: dict, account: str, err_str: str, task=None) -> None:
+    """触发微信频率限制：记录冷却截止时刻并写日志。"""
+    hours = max(0.5, float(policy.get("freq_control_cooldown_hours", 6.0)))
+    until = datetime.now() + timedelta(hours=hours)
+    policy["cooldown_until"] = until.strftime("%Y-%m-%d %H:%M:%S")
+    _write_policy(policy)
+    if task:
+        monitor.set_cooldown(task, datetime.fromisoformat(policy["cooldown_until"]).astimezone().isoformat())
+    _append_log(
+        LOG_CRAWL_ERROR,
+        f"触发微信频率限制（{account}），进入 {hours:g} 小时冷却，截止 {policy['cooldown_until']}",
+        {"account": account, "error": err_str, "cooldown_until": policy["cooldown_until"]},
+    )
+
+
+def _policy_view(policy: dict) -> dict:
+    remaining = _cooldown_remaining_seconds(policy)
+    view = dict(policy)
+    view["cooldown_active"] = remaining > 0
+    view["cooldown_remaining_minutes"] = int(remaining // 60) + (1 if remaining > 0 else 0)
+    return view
+
+
 _scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
 _schedule_state = {
     "enabled": False,
@@ -126,27 +356,45 @@ def _scheduled_crawl_job() -> None:
     if not _schedule_state["enabled"]:
         return
     _schedule_state["last_run_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if _crawl_state["running"]:
+    try:
+        reservation = _reserve_crawl("scheduled")
+    except HTTPException as exc:
         _schedule_state["last_status"] = "skipped"
-        _schedule_state["last_message"] = "上一次爬取仍在进行中，本次跳过"
+        _schedule_state["last_message"] = str(exc.detail)
         _persist_schedule_state()
         return
     _schedule_state["last_status"] = "running"
     _schedule_state["last_message"] = "已触发定时爬取"
     _persist_schedule_state()
     try:
-        _run_crawl()
-        if _crawl_state["errors"]:
+        result = _run_crawl(*reservation)
+        counts = result["result"]
+        if counts["failed_count"] or counts["interrupted_count"] or counts["rate_limited"]:
             _schedule_state["last_status"] = "error"
-            _schedule_state["last_message"] = f"定时爬取完成，但有 {len(_crawl_state['errors'])} 个错误"
+        elif counts["partial_count"]:
+            _schedule_state["last_status"] = "partial"
+        elif counts["target_count"] == counts["skipped_count"]:
+            _schedule_state["last_status"] = "skipped"
         else:
             _schedule_state["last_status"] = "success"
-            _schedule_state["last_message"] = f"定时爬取完成，新增 {_crawl_state['new_articles']} 篇文章"
+        _schedule_state["last_message"] = _describe_outcome(result)
     except Exception as e:
         _schedule_state["last_status"] = "error"
         _schedule_state["last_message"] = f"定时爬取异常：{e}"
     finally:
         _persist_schedule_state()
+    # 外部信源（RSS 等）是公众号抓取之外的第二水源，
+    # 定时任务顺带同步一次；公众号限流冷却期间它仍能独立工作。
+    try:
+        from src.content_loop import sync_external_sources
+        result = sync_external_sources()
+        _append_log(
+            LOG_EXTERNAL_SYNC,
+            f"定时同步外部信源：{result['items_synced']} 条内容，{len(result['errors'])} 个错误",
+            {"items_synced": result["items_synced"], "errors": result["errors"][:10], "trigger": "schedule"},
+        )
+    except Exception as e:
+        _append_log(LOG_CRAWL_ERROR, f"定时同步外部信源失败：{e}", {"error": str(e), "trigger": "schedule"})
 
 
 def _ensure_scheduler_job() -> None:
@@ -160,6 +408,7 @@ def _ensure_scheduler_job() -> None:
         trigger="cron",
         hour=int(hour_str),
         minute=int(minute_str),
+        jitter=180,
         id="daily-crawl",
         replace_existing=True,
     )
@@ -194,6 +443,20 @@ class AccountStatus(BaseModel):
     latest_update_time: str # 最后一次成功爬取的时间
 
 
+class CrawlResult(BaseModel):
+    task_id: str
+    target_count: int
+    failed_count: int
+    skipped_count: int
+    completed_count: int
+    interrupted_count: int
+    pending_count: int
+    running_count: int
+    partial_count: int
+    rate_limited: bool
+    cooldown_until: str | None
+
+
 class CrawlStatus(BaseModel):
     """爬取任务的实时进度，前端通过轮询获取。"""
     running: bool
@@ -205,6 +468,7 @@ class CrawlStatus(BaseModel):
     finished_at: str
     new_articles: int
     auth_error: bool = False
+    result: CrawlResult | None = None
 
 
 class CrawlScheduleStatus(BaseModel):
@@ -238,6 +502,21 @@ class ExternalSyncRequest(BaseModel):
 
 
 ExternalImportRequest = ExternalSyncRequest
+
+
+class YouMindImportRequest(BaseModel):
+    """Already-fetched text only; no path input, crawling, or AI execution."""
+    model_config = ConfigDict(extra="forbid")
+    file_id: StrictStr = Field(min_length=1, max_length=128)
+    url: StrictStr = Field(min_length=1, max_length=8192)
+    title: StrictStr = Field(min_length=1, max_length=2000)
+    author: StrictStr = Field(default="", max_length=500)
+    published_at_raw: StrictStr = Field(default="", max_length=500)
+    content_markdown: StrictStr = Field(min_length=200, max_length=2 * 1024 * 1024)
+    board_id: StrictStr = Field(default="", max_length=128)
+    source_name: StrictStr = Field(default="", max_length=500)
+    body_integrity: StrictStr = "unverified"
+    fetched_at: StrictStr = Field(default="", max_length=500)
 
 
 class ExternalSourceUpsertRequest(BaseModel):
@@ -303,6 +582,10 @@ LOG_EXECUTION_RUN_COMPLETED = "execution_run_completed"
 LOG_EXECUTION_RUN_FAILED = "execution_run_failed"
 LOG_EXECUTION_RUN_REJECTED = "execution_run_rejected"
 LOG_EXECUTION_RUN_DEGRADED = "execution_run_degraded"
+LOG_CREDENTIAL_SWITCH = "credential_switch"
+LOG_CREDENTIAL_REMOVE = "credential_remove"
+LOG_POLICY_UPDATE = "policy_update"
+LOG_EXTERNAL_SOURCE_REMOVE = "external_source_remove"
 
 
 def _append_execution_outcome(run: dict, message: str, details: dict | None = None) -> None:
@@ -337,7 +620,7 @@ def _append_log(log_type: str, message: str, details: dict | None = None) -> Non
         # 确保目录存在（初次运行时 data/ 可能还没有）
         LOGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(LOGS_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.write(json.dumps(safe_log(entry), ensure_ascii=False) + "\n")
 
 
 # ── 工具函数 ────────────────────────────────────────────────────────────────────
@@ -532,12 +815,8 @@ def add_account(body: ConfirmAddRequest):
     if not name or not fakeid:
         raise HTTPException(status_code=400, detail="name 和 fakeid 不能为空")
 
-    name2fakeid = _read_name2fakeid()
-    if name in name2fakeid:
+    if not monitor.change(name, fakeid):
         raise HTTPException(status_code=409, detail=f"公众号「{name}」已在列表中")
-
-    name2fakeid[name] = fakeid
-    _write_name2fakeid(name2fakeid)
 
     # 记录操作日志
     _append_log(LOG_ACCOUNT_ADD, f"添加公众号「{name}」", {"name": name, "fakeid": fakeid})
@@ -558,12 +837,8 @@ def remove_account(name: str):
     从跟踪列表中移除公众号（只删除 name2fakeid.json 中的记录，
     不删除已爬取的文章数据，如需清理可使用缓存清理功能）。
     """
-    name2fakeid = _read_name2fakeid()
-    if name not in name2fakeid:
+    if not monitor.change(name, None, remove=True):
         raise HTTPException(status_code=404, detail=f"公众号「{name}」不在列表中")
-
-    del name2fakeid[name]
-    _write_name2fakeid(name2fakeid)
     _append_log(LOG_ACCOUNT_REMOVE, f"移除公众号「{name}」", {"name": name})
 
 
@@ -696,7 +971,7 @@ _crawl_lock = threading.Lock()  # 仅用于防止并发启动两个爬取任务
 _AUTH_FAIL_MSGS = {"invalid session", "invalid csrf token", "csrf token invalid"}
 
 
-def _check_auth_valid() -> tuple[str, str]:
+def _check_auth_valid(id_info=None) -> tuple[str, str]:
     """
     向微信 API 发送一次轻量探测请求，检测 token/cookie 是否有效。
 
@@ -708,7 +983,8 @@ def _check_auth_valid() -> tuple[str, str]:
     import requests
     from src.utils.data_manager import data_manager
 
-    id_info = data_manager.id_info
+    if id_info is None:
+        id_info = data_manager.id_info
     token = id_info.get("token", "").strip()
     cookie = id_info.get("cookie", "").strip()
     if not token or not cookie:
@@ -731,22 +1007,86 @@ def _check_auth_valid() -> tuple[str, str]:
     session.trust_env = False
 
     try:
-        resp = session.get(
+        response = session.get(
             "https://mp.weixin.qq.com/cgi-bin/searchbiz?",
             params=params,
             headers=headers,
             timeout=10,
-        ).json()
+        )
+        if response.status_code == 429:
+            return "rate_limited", "微信预检请求频率受限"
+        response.raise_for_status()
+        resp = response.json()
     except Exception as e:
-        return "transport_error", f"检测时出现网络异常: {e}"
+        return "transport_error", f"预检微信接口时网络异常: {safe_log(str(e))}"
 
-    err_msg = resp.get("base_resp", {}).get("err_msg", "ok")
+    if not isinstance(resp, dict) or not isinstance(resp.get("base_resp"), dict):
+        return "transport_error", "微信未返回有效的预检结果"
+    reply = resp["base_resp"]
+    err_msg = str(reply.get("err_msg", "")).lower()
+    if _is_freq_control_error(err_msg) or str(reply.get("ret")) in {"200013", "45009", "45011"}:
+        return "rate_limited", "微信预检请求频率受限"
     if err_msg in _AUTH_FAIL_MSGS:
         return "auth_invalid", f"凭证已失效（{err_msg}）"
+    if reply.get("ret") != 0 or err_msg != "ok":
+        return "transport_error", "微信未返回有效的预检结果"
     return "ok", ""
 
 
-def _run_crawl() -> None:
+def _reserve_crawl(trigger):
+    # Publish the reservation before launching the thread. Both scheduler and HTTP use this lock.
+    with _crawl_lock:
+        targets = _read_name2fakeid()
+        profiles = _load_credentials()
+        snapshot = monitor.load_json("id_info.json")
+        matches = [p["name"] for p in profiles.get("profiles", [])
+                   if p.get("name") and p.get("token") == snapshot.get("token")
+                   and p.get("cookie") == snapshot.get("cookie")]
+        selected = profiles.get("active")
+        credential = selected if selected in matches else next(iter(matches), None)
+        reason = None
+        code = 409
+        if _crawl_state["running"]:
+            reason = "上一次采集仍在进行"
+        else:
+            remaining = _cooldown_remaining_seconds(_read_policy())
+            if remaining > 0:
+                code = 429
+                reason = f"微信频率限制冷却中，约 {int(remaining // 60) + 1} 分钟后再试"
+        task = monitor.enqueue(trigger, credential, targets, reason)
+        if reason:
+            raise HTTPException(status_code=code, detail=reason)
+        _crawl_state["running"] = True
+        return task, targets, snapshot
+
+
+def _task_status(task=None):
+    return monitor.task_status(task, _read_policy().get("cooldown_until"))
+
+
+def _describe_outcome(status):
+    result = status["result"]
+    parts = [f"共 {result['target_count']} 个公众号",
+             f"完成 {result['completed_count']} 个，新增 {status['new_articles']} 篇"]
+    for key, label in (("failed_count", "失败"), ("skipped_count", "跳过"),
+                       ("partial_count", "部分完成"), ("interrupted_count", "中断")):
+        if result[key]:
+            parts.append(f"{label} {result[key]} 个")
+    if result["rate_limited"]:
+        parts.append("微信请求频率受限")
+    return "，".join(parts)
+
+
+def _run_crawl(task, targets, snapshot):
+    try:
+        _execute_crawl(task, targets, snapshot)
+        return _task_status(task)
+    finally:
+        with _crawl_lock:
+            _crawl_state["running"] = False
+
+
+def _execute_crawl(task, targets, snapshot):
     """
     后台爬取线程的主函数，流程如下：
 
@@ -762,7 +1102,7 @@ def _run_crawl() -> None:
 
     try:
         # ── 第一步：立即更新 total，让前端尽快看到正确的进度分母 ──
-        quick_n2f = _read_name2fakeid()
+        quick_n2f = targets
         started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _crawl_state.update({
             "running": True,
@@ -776,13 +1116,25 @@ def _run_crawl() -> None:
             "auth_error": False,
         })
 
+        if not targets:
+            return
         from src.crawler.wechat_request import WechatRequest
         from src.llm.article_summary import summarize_article
         from src.llm.article_tagging import tag_article
         from src.utils.data_manager import data_manager
         from src.utils.helpers import time_now
 
-        # ── 第二步：从磁盘重新加载，确保内存数据是最新的 ──
+        # ── 第二步：读取请求策略，限流冷却期内直接放弃本轮 ──
+        policy = _read_policy()
+        remaining = _cooldown_remaining_seconds(policy)
+        if remaining > 0:
+            monitor.finish(task, None, "skipped", "微信限流冷却中")
+            msg = f"处于微信限流冷却期，剩余约 {int(remaining // 60) + 1} 分钟，本轮爬取已取消"
+            _crawl_state["errors"].append(msg)
+            _append_log(LOG_CRAWL_ERROR, msg, {"cooldown_until": policy["cooldown_until"], "stage": "cooldown"})
+            return
+
+        # ── 第三步：从磁盘重新加载，确保内存数据是最新的 ──
         # 特别是 id_info，用户可能在服务运行时手动修改了 token/cookie
         data_manager.reload("id_info")
         data_manager.reload("name2fakeid")
@@ -791,10 +1143,15 @@ def _run_crawl() -> None:
         data_manager.reload("deleted_article_ids")
         data_manager.reload("message_detail_text")
 
-        # ── 第三步：凭证预检 ──────────────────────────────────────────
+        # ── 第四步：凭证预检 ──────────────────────────────────────────
         # 如果凭证已失效，提前终止，避免每个账号都等待超时再报错
-        auth_status, auth_reason = _check_auth_valid()
+        auth_status, auth_reason = _check_auth_valid(snapshot)
+        if auth_status == "rate_limited":
+            _enter_freq_control_cooldown(policy, "凭据预检", auth_reason, task)
+            monitor.finish(task, None, "skipped", auth_reason)
+            return
         if auth_status == "auth_invalid":
+            monitor.finish(task, None, "auth_failed", "微信凭据缺失或已失效")
             _crawl_state["auth_error"] = True
             _crawl_state["errors"].append(f"凭证失效，已终止爬取：{auth_reason}")
             _mark_auth_failed(auth_reason)
@@ -805,19 +1162,31 @@ def _run_crawl() -> None:
             _crawl_state["errors"].append(warning)
             _append_log(LOG_CRAWL_ERROR, warning, {"reason": auth_reason, "stage": "auth_precheck"})
 
-        name2fakeid: dict[str, str] = dict(data_manager.name2fakeid)
+        name2fakeid: dict[str, str] = targets
         # reload 后账号数可能与 quick_n2f 不同，更新 total 保持一致
         _crawl_state["total"] = len(name2fakeid)
 
         _append_log(LOG_CRAWL_START, f"开始爬取，共 {len(name2fakeid)} 个公众号",
                     {"accounts": list(name2fakeid.keys())})
 
-        wechat = WechatRequest(auto_login=False)  # 禁止自动打开浏览器，凭证失效时抛异常
+        wechat = WechatRequest(
+            auto_login=False,  # 禁止自动打开浏览器，凭证失效时抛异常
+            page_delay_seconds=policy["page_delay_seconds"],
+            jitter_ratio=policy["jitter_ratio"],
+        )
+        wechat.token = snapshot.get("token", "")
+        wechat.headers["Cookie"] = snapshot.get("cookie", "")
         new_total = 0  # 本次爬取新增文章的累计数
 
-        # ── 第四步：逐个公众号爬取 ──────────────────────────────────────
+        # ── 第五步：逐个公众号爬取（账号之间按策略 sleep，避免触发 freq control）──
+        first_account = True
         for oa_name, fakeid in name2fakeid.items():
+            if first_account:
+                first_account = False
+            else:
+                _policy_sleep(policy["account_delay_seconds"], policy["jitter_ratio"])
             _crawl_state["current"] = oa_name  # 更新"正在处理"的账号名，供前端展示
+            monitor.start_target(task, oa_name)
             try:
                 # 首次爬取该公众号时，初始化其记录结构
                 if oa_name not in data_manager.message_info:
@@ -831,16 +1200,17 @@ def _run_crawl() -> None:
                 new_articles = wechat.fakeid2message_update(fakeid, existing_blogs)
 
                 if new_articles:
+                    monitor.stage(task, oa_name, new_articles)
                     data_manager.message_info[oa_name]["blogs"].extend(new_articles)
-                    new_total += len(new_articles)
                     detail_dirty = False
                     # 新文章：下载封面 + 拉取正文写入 message_detail_text.json
                     for article in new_articles:
                         _download_cover(article["id"], article.get("cover", ""))
                         if _fetch_article_detail_text(article["id"], article.get("link", "")):
                             detail_dirty = True
-                    if detail_dirty:
-                        data_manager.write("message_detail_text")
+                    if detail_dirty and not data_manager.write("message_detail_text"):
+                        # Compute content_ok only from content that reached disk.
+                        data_manager.reload("message_detail_text")
 
                     # LLM 打标签与摘要（仅当配置了 QWEN35_27B_ENDPOINT；失败不影响爬取）
                     try:
@@ -859,51 +1229,64 @@ def _run_crawl() -> None:
 
                 # 更新最后爬取时间
                 data_manager.message_info[oa_name]["latest_update_time"] = time_now()
-                data_manager.write("message_info")
+                if not data_manager.write("message_info"):
+                    raise OSError("文章索引写盘失败")
+                new_total += len(new_articles)
+                records = [dict(a, content_ok=has_body(data_manager.message_detail_text.get(a["id"])))
+                           for a in brief_articles(new_articles)]
+                status = "success" if records else "no_new"
+                reason = None
+                if any(not row["content_ok"] for row in records):
+                    status, reason = "partial", "文章索引已保存，部分正文未取得"
+                monitor.finish(task, oa_name, status, reason, records)
 
                 # 爬取成功 → 凭证有效，更新状态
                 _mark_auth_ok()
 
             except Exception as e:
+                data_manager.reload("message_info")
                 err_str = str(e)
-                err_msg = f"{oa_name}: {err_str}"
+                auth_failed = any(s in err_str.lower() for s in ("invalid session", "invalid csrf", "csrf token", "凭证已失效"))
+                fail_reason = "微信凭据失效" if auth_failed else "采集或保存失败"
+                if _is_freq_control_error(err_str):
+                    fail_reason = "微信请求频率受限"
+                monitor.finish(task, oa_name, "auth_failed" if auth_failed else "error", fail_reason)
+                err_msg = f"{oa_name}: {fail_reason}"
                 _crawl_state["errors"].append(err_msg)
-                _append_log(LOG_CRAWL_ERROR, f"爬取「{oa_name}」失败：{e}",
-                            {"account": oa_name, "error": err_str})
+                _append_log(LOG_CRAWL_ERROR, f"爬取「{oa_name}」失败：{fail_reason}",
+                            {"account": oa_name, "error": fail_reason})
                 # 判断是否是凭证失效导致的错误（微信 API 返回的特定错误字符串）
                 if any(kw in err_str.lower() for kw in ("invalid session", "invalid csrf", "csrf token", "session")):
-                    _mark_auth_failed(err_str)
+                    _mark_auth_failed("微信凭据失效")
+                # 触发微信频率限制：进入冷却期并立刻终止本轮，不再继续请求其余账号
+                if _is_freq_control_error(err_str):
+                    monitor.finish(task, None, "skipped", "微信请求频率受限，剩余目标已跳过")
+                    _enter_freq_control_cooldown(policy, oa_name, fail_reason, task)
+                    break
             finally:
                 # 无论成功还是失败，都算处理完一个，done + 1
                 _crawl_state["done"] += 1
                 _crawl_state["new_articles"] = new_total
 
     except Exception as e:
+        monitor.finish(task, None, "error", "采集任务初始化或执行失败")
         # 初始化阶段（循环外）出现的异常
         err_str = str(e)
-        _crawl_state["errors"].append(f"初始化失败: {err_str}")
-        _append_log(LOG_CRAWL_ERROR, f"爬取初始化失败：{e}", {"error": err_str})
+        _crawl_state["errors"].append("采集任务初始化或执行失败")
+        _append_log(LOG_CRAWL_ERROR, "采集任务初始化或执行失败")
         if any(kw in err_str.lower() for kw in ("invalid session", "invalid csrf", "csrf token", "cookie", "token")):
-            _mark_auth_failed(err_str)
+            _mark_auth_failed("微信凭据失效")
     finally:
         # 无论正常结束还是抛出异常，都要更新结束状态
         finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _crawl_state["current"] = ""
         _crawl_state["finished_at"] = finished_at
-        _crawl_state["running"] = False
-        errors = _crawl_state["errors"]
-        _append_log(
-            LOG_CRAWL_FINISH,
-            f"爬取完成：新增 {_crawl_state['new_articles']} 篇，"
-            f"共 {_crawl_state['total']} 个公众号，{len(errors)} 个错误",
-            {
-                "new_articles": _crawl_state["new_articles"],
-                "total_accounts": _crawl_state["total"],
-                "errors": errors,
-                "started_at": _crawl_state.get("started_at", ""),
-                "finished_at": finished_at,
-            },
-        )
+        status = _task_status(task)
+        _append_log(LOG_CRAWL_FINISH, "采集结束：" + _describe_outcome(status),
+                    {"task_id": task, "new_articles": status["new_articles"], "total_accounts": status["total"],
+                     "errors": status["errors"], "started_at": status["started_at"],
+                     "finished_at": status["finished_at"], "result": status["result"]})
+
 
 
 @app.post("/api/crawl")
@@ -912,13 +1295,17 @@ def start_crawl():
     启动后台爬取任务。
     同一时间只允许一个爬取任务运行，重复调用返回 409 冲突。
     """
-    with _crawl_lock:
-        if _crawl_state["running"]:
-            raise HTTPException(status_code=409, detail="爬取任务正在进行中，请等待完成后再试")
-        # daemon=True：主进程退出时后台线程自动终止，不会阻止程序退出
-        t = threading.Thread(target=_run_crawl, daemon=True)
-        t.start()
-    return {"status": "started", "message": "爬取任务已开始"}
+    reservation = _reserve_crawl("manual")
+    try:
+        threading.Thread(target=_run_crawl, args=reservation, daemon=True).start()
+    except Exception:
+        try:
+            monitor.finish(reservation[0], None, "error", "未能启动采集线程")
+        finally:
+            with _crawl_lock:
+                _crawl_state["running"] = False
+        raise
+    return {"status": "started", "message": "爬取任务已开始", "task_id": reservation[0]}
 
 
 
@@ -953,9 +1340,48 @@ def update_crawl_schedule(body: CrawlScheduleUpdate):
     _ensure_scheduler_job()
     return CrawlScheduleStatus(**_schedule_state)
 
+class CrawlPolicyUpdate(BaseModel):
+    """抓取策略可调项；不传则保持原值。clear_cooldown=true 手动解除限流冷却。"""
+    account_delay_seconds: float | None = None
+    page_delay_seconds: float | None = None
+    jitter_ratio: float | None = None
+    freq_control_cooldown_hours: float | None = None
+    clear_cooldown: bool = False
+
+
+@app.get("/api/crawl/policy")
+def get_crawl_policy():
+    """读取当前请求节奏与限流冷却状态。"""
+    return _policy_view(_read_policy())
+
+
+@app.post("/api/crawl/policy")
+def update_crawl_policy(body: CrawlPolicyUpdate):
+    """更新请求节奏配置；数值会被夹在安全范围内。"""
+    policy = _read_policy()
+    if body.account_delay_seconds is not None:
+        policy["account_delay_seconds"] = min(300.0, max(0.0, float(body.account_delay_seconds)))
+    if body.page_delay_seconds is not None:
+        policy["page_delay_seconds"] = min(120.0, max(0.0, float(body.page_delay_seconds)))
+    if body.jitter_ratio is not None:
+        policy["jitter_ratio"] = min(1.0, max(0.0, float(body.jitter_ratio)))
+    if body.freq_control_cooldown_hours is not None:
+        policy["freq_control_cooldown_hours"] = min(72.0, max(0.5, float(body.freq_control_cooldown_hours)))
+    if body.clear_cooldown:
+        policy["cooldown_until"] = ""
+    _write_policy(policy)
+    _append_log(LOG_POLICY_UPDATE, "更新抓取策略", _policy_view(policy))
+    return _policy_view(policy)
+
+
 @app.get("/api/crawl/status", response_model=CrawlStatus)
-def get_crawl_status():
-    """返回当前爬取任务的实时进度，前端每隔 800ms 轮询一次。"""
+def get_crawl_status(task_id: str | None = None):
+    """Return the admitted task even after a rejected retry or process restart."""
+    status = _task_status(task_id)
+    if status is not None:
+        return CrawlStatus(**status)
+    if task_id:
+        raise HTTPException(status_code=404, detail="采集任务不存在")
     return CrawlStatus(**_crawl_state)
 
 
@@ -1351,6 +1777,27 @@ def content_loop_sources():
     return load_external_source_configs(allow_example=True)
 
 
+@app.delete("/api/content-loop/sources/{source_id}")
+def content_loop_remove_source(source_id: str):
+    """从 external_sources.json 移除一个外部信源配置；已入池内容不受影响。"""
+    path = DATA_DIR / "external_sources.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="external_sources.json 不存在")
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+    if isinstance(config, list):
+        config = {"sources": config}
+    sources = [s for s in config.get("sources", []) if isinstance(s, dict)]
+    remaining = [s for s in sources if s.get("id") != source_id]
+    if len(remaining) == len(sources):
+        raise HTTPException(status_code=404, detail=f"信源 {source_id} 不存在")
+    config["sources"] = remaining
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+    _append_log(LOG_EXTERNAL_SOURCE_REMOVE, f"已移除外部信源：{source_id}", {"source_id": source_id})
+    return {"removed": source_id, "sources_total": len(remaining)}
+
+
 @app.post("/api/content-loop/sources")
 def content_loop_upsert_source(body: ExternalSourceUpsertRequest):
     """新增或更新 B 站视频 / 播客 RSS 信源，可立即同步到统一内容池。"""
@@ -1540,6 +1987,19 @@ def content_loop_sync_wechat():
         raise HTTPException(status_code=500, detail=f"同步内容池失败：{e}（run {e.run_id}）")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"同步内容池失败：{e}")
+
+
+@app.post("/api/content-loop/import-youmind")
+def content_loop_import_youmind(body: YouMindImportRequest):
+    """Import a bounded YouMind article and return its verified store receipt."""
+    from src.content_loop.youmind_source import import_youmind_item
+
+    try:
+        return import_youmind_item(body.model_dump(), path=DATA_DIR / "content_items.jsonl")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="YouMind 文章入库或回读失败，请检查本地内容池") from exc
 
 
 @app.post("/api/content-loop/sync-external")
@@ -1968,7 +2428,7 @@ def get_logs(limit: int = 200):
     # 先取最后 limit 行（最新的），再反转让最新的排在最前
     for line in reversed(lines[-limit:]):
         try:
-            entries.append(json.loads(line))
+            entries.append(safe_log(json.loads(line)))
         except json.JSONDecodeError:
             continue
     return entries
@@ -2280,8 +2740,15 @@ def check_auth_now():
     # 先重新加载，确保使用的是用户最新修改的凭证
     data_manager.reload("id_info")
 
+    policy = _read_policy()
+    if _cooldown_remaining_seconds(policy) > 0:
+        raise HTTPException(status_code=429, detail="微信限流冷却中")
     status, reason = _check_auth_valid()
-    if status == "ok":
+    if status == "rate_limited":
+        _enter_freq_control_cooldown(policy, "凭据检测", reason)
+        _auth_state["checked_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _auth_state["error"] = reason
+    elif status == "ok":
         _mark_auth_ok()
     elif status == "auth_invalid":
         _mark_auth_failed(reason)
@@ -2290,6 +2757,46 @@ def check_auth_now():
         _auth_state["error"] = reason
 
     return _build_auth_status()
+
+
+# ── 多套凭证管理 ──────────────────────────────────────────────────────────────
+# 凭证只能通过扫码登录进入档案；这些端点只负责列出（脱敏）、切换和删除，
+# 任何情况下都不返回 token/cookie。
+
+class CredentialActivateRequest(BaseModel):
+    name: str
+
+
+@app.get("/api/auth/credentials")
+def list_credentials():
+    """列出所有凭证档案（脱敏视图：名称、时间、是否激活）。"""
+    return _public_credentials()
+
+
+@app.post("/api/auth/credentials/activate")
+def activate_credential(body: CredentialActivateRequest):
+    """切换当前生效的凭证档案。"""
+    name = str(body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name 不能为空")
+    result = _activate_credential(name)
+    return {"activated": result["name"], "activated_at": result["activated_at"]}
+
+
+@app.delete("/api/auth/credentials/{name}")
+def remove_credential(name: str):
+    """删除一套未激活的凭证档案；当前激活的档案不允许删除。"""
+    data = _load_credentials()
+    if name == str(data.get("active", "")):
+        raise HTTPException(status_code=409, detail="不能删除当前激活的凭证档案，请先切换到其他凭证")
+    profiles = [p for p in data.get("profiles", []) if isinstance(p, dict)]
+    remaining = [p for p in profiles if p.get("name") != name]
+    if len(remaining) == len(profiles):
+        raise HTTPException(status_code=404, detail=f"凭证档案「{name}」不存在")
+    data["profiles"] = remaining
+    _write_credentials_file(data)
+    _append_log(LOG_CREDENTIAL_REMOVE, f"已删除凭证档案：{name}", {"name": name})
+    return {"removed": name}
 
 
 # ── 扫码登录 ────────────────────────────────────────────────────────────────────
@@ -2308,20 +2815,46 @@ _login_state: dict = {
     "qrcode_at": "",     # 截图时间（"HH:MM:SS"）
     "started_at": "",    # 登录流程开始时间
     "finished_at": "",   # 登录流程结束时间
+    "profile_name": "",  # 本次登录成功后存入的凭证档案名（空 = 自动命名）
 }
 _login_lock = threading.Lock()  # 保护 _login_state 的多线程读写
+_login_cancel = threading.Event()
 
 
-def _run_login() -> None:
+def _acquire_qr_slot():
+    import fcntl
+
+    lock_path = Path(os.environ.get("WXCOLLECT_QR_LOCK", "/run/wxcollect-qr/slot-0.lock"))
+    if not lock_path.exists():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        raise HTTPException(status_code=429, detail="当前正有其他账号扫码登录，请约 30 秒后重试。")
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _run_login(qr_slot_fd: int | None = None) -> None:
     """
     后台登录线程：
       - 用无头 Chrome 打开微信登录页面（不弹出可见窗口）
       - 循环截图，让前端可以展示二维码供用户扫描
       - 检测到 URL 含 token 后，提取 token + cookie 写入 id_info.json
-      - 3 分钟内未扫码则超时退出
+      - 3 分钟内未扫码或用户主动取消则立即退出并清理临时目录
     """
     import os
     import re
+    import shutil
+    import tempfile
     import time
 
     # 清除代理环境变量，避免本地 Chrome DevTools WebSocket 连接被代理拦截
@@ -2330,13 +2863,28 @@ def _run_login() -> None:
     os.environ["NO_PROXY"] = "127.0.0.1,localhost"
 
     bro = None
+    tmp_profile = tempfile.mkdtemp(prefix="wxcollect-chrome-")
     try:
         from DrissionPage import ChromiumPage, ChromiumOptions
         from src.utils.data_manager import data_manager
 
+        if _login_cancel.is_set():
+            raise RuntimeError("已取消扫码登录")
+
         # headless=True：不弹出可见窗口，在后台渲染页面
         # auto_port()：自动分配调试端口，避免与已有 Chrome 冲突
-        co = ChromiumOptions().auto_port().headless(True)
+        co = ChromiumOptions().set_tmp_path(tmp_profile).auto_port().headless(True)
+        for _arg in (
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--mute-audio",
+        ):
+            co.set_argument(_arg)
+        co.set_argument("--js-flags", "--max-old-space-size=256")
         bro = ChromiumPage(co)
         bro.set.window.size(1280, 800)  # 设置虚拟窗口大小，影响截图分辨率
         bro.get("https://mp.weixin.qq.com/")
@@ -2346,6 +2894,8 @@ def _run_login() -> None:
         qr_wait_deadline = time.time() + 35
         qr_elem = None
         while time.time() < qr_wait_deadline and "token" not in bro.url:
+            if _login_cancel.is_set():
+                raise RuntimeError("已取消扫码登录")
             try:
                 qr_elem = bro.ele("css:img[src*='qrcode']", timeout=2)
                 if qr_elem:
@@ -2371,6 +2921,8 @@ def _run_login() -> None:
         start = time.time()
 
         while "token" not in bro.url:
+            if _login_cancel.is_set():
+                raise RuntimeError("已取消扫码登录")
             if time.time() - start > max_wait:
                 raise Exception("等待扫码超时（3 分钟），请重试")
 
@@ -2382,12 +2934,15 @@ def _run_login() -> None:
             except Exception:
                 pass
 
-            if img_b64:
+            if img_b64 and not _login_cancel.is_set():
                 with _login_lock:
                     _login_state["qrcode_img"] = f"data:image/png;base64,{img_b64}"
                     _login_state["qrcode_at"] = datetime.now().strftime("%H:%M:%S")
 
-            time.sleep(2)  # 每 2 秒刷新一次截图（二维码会过期刷新）
+            for _ in range(4):
+                if _login_cancel.is_set():
+                    raise RuntimeError("已取消扫码登录")
+                time.sleep(0.5)
 
         # ── 扫码成功，从 URL 提取 token ──
         match = re.search(r"token=(\d+)", bro.url)
@@ -2404,6 +2959,12 @@ def _run_login() -> None:
         data_manager.id_info["cookie"] = cookie_str
         data_manager.write("id_info")
 
+        # 同时存入多套凭证档案（同名覆盖，空名自动命名），并设为当前激活
+        with _login_lock:
+            _profile_name = _login_state.get("profile_name", "")
+        _saved_profile = _save_credential_profile(_profile_name, token, cookie_str, source="login")
+        _append_log(LOG_CREDENTIAL_SWITCH, f"扫码登录成功，凭证已存入档案：{_saved_profile}", {"name": _saved_profile})
+
         _mark_auth_ok()
         with _login_lock:
             _login_state.update(running=False, done=True, error="",
@@ -2415,12 +2976,18 @@ def _run_login() -> None:
                                 qrcode_img="", qrcode_at="",
                                 finished_at=datetime.now().strftime("%H:%M:%S"))
     finally:
-        # 无论成功还是失败，都关闭浏览器，释放资源
+        # 无论成功还是失败，都关闭浏览器、清理临时目录并释放全局扫码槽位
         try:
             if bro:
                 bro.quit()
         except Exception:
             pass
+        shutil.rmtree(tmp_profile, ignore_errors=True)
+        if qr_slot_fd is not None:
+            try:
+                os.close(qr_slot_fd)
+            except OSError:
+                pass
 
 
 class LoginStatus(BaseModel):
@@ -2432,21 +2999,48 @@ class LoginStatus(BaseModel):
     finished_at: str
 
 
+class LoginStartRequest(BaseModel):
+    """启动扫码登录时可指定凭证档案名；为空则登录成功后自动命名。"""
+    profile_name: str | None = None
+
+
 @app.post("/api/auth/login")
-def start_login():
+def start_login(body: LoginStartRequest | None = None):
     """
     启动扫码登录流程（后台线程），立即返回。
-    同一时间只允许一个登录流程运行。
+    同一时间只允许一个登录流程运行；部署环境同时通过全局锁限制并发无头浏览器数。
     """
+    profile_name = str((body.profile_name if body else "") or "").strip()[:40]
     with _login_lock:
         if _login_state["running"]:
             return {"detail": "已有登录流程正在进行，请扫描当前二维码"}
+        qr_slot_fd = _acquire_qr_slot()
+        _login_cancel.clear()
         _login_state.update(running=True, done=False, error="",
                             qrcode_img="", qrcode_at="",
                             started_at=datetime.now().strftime("%H:%M:%S"),
-                            finished_at="")
-    threading.Thread(target=_run_login, daemon=True).start()
+                            finished_at="", profile_name=profile_name)
+    try:
+        threading.Thread(target=_run_login, args=(qr_slot_fd,), daemon=True).start()
+    except Exception:
+        if qr_slot_fd is not None:
+            try:
+                os.close(qr_slot_fd)
+            except OSError:
+                pass
+        with _login_lock:
+            _login_state.update(running=False, done=True, error="无法启动扫码线程")
+        raise
     return {"detail": "正在加载登录页面，请稍候..."}
+
+
+@app.post("/api/auth/login/cancel")
+def cancel_login():
+    """取消当前正在等待扫码的登录流程，立即释放浏览器内存与全局扫码槽位。"""
+    _login_cancel.set()
+    with _login_lock:
+        was_running = bool(_login_state["running"])
+    return {"cancelled": was_running}
 
 
 @app.get("/api/auth/login/status", response_model=LoginStatus)

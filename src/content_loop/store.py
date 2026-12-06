@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
+import tempfile
+import threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +21,10 @@ EXTERNAL_SOURCES_FILE = DATA_DIR / "external_sources.json"
 EXTERNAL_SOURCES_EXAMPLE_FILE = DATA_DIR / "external_sources.example.json"
 
 FEEDBACK_PROJECTION_FILE = DATA_DIR / "feedback_projection.jsonl"
+
+# Shared by content-pool upserts, feedback, and connector read/write/readback.
+# This protects one process; JSONL publication below is atomic for readers.
+CONTENT_ITEMS_LOCK = threading.RLock()
 
 PRESERVED_ITEM_FIELDS = {
     "human_decision",
@@ -91,9 +99,24 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    previous_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as f:
+            temporary = Path(f.name)
+            for row in rows:
+                f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if previous_mode is not None:
+            temporary.chmod(previous_mode)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def append_jsonl(path: Path, row: dict[str, Any]) -> None:
@@ -273,39 +296,40 @@ def upsert_content_items(
     *,
     path: str | Path = CONTENT_ITEMS_FILE,
 ) -> dict[str, Any]:
-    target = Path(path)
-    existing = read_jsonl(target)
-    by_id = {str(item.get("id")): item for item in existing if item.get("id")}
-    inserted = 0
-    updated = 0
+    with CONTENT_ITEMS_LOCK:
+        target = Path(path)
+        existing = read_jsonl(target)
+        by_id = {str(item.get("id")): item for item in existing if item.get("id")}
+        inserted = 0
+        updated = 0
 
-    for item in items:
-        item_id = str(item.get("id") or "").strip()
-        if not item_id:
-            continue
-        previous = by_id.get(item_id, {})
-        merged = {**previous, **item}
-        for field in PRESERVED_ITEM_FIELDS:
-            if field in previous and previous[field] not in (None, "", [], {}):
-                merged[field] = previous[field]
-        if previous:
-            updated += 1
-        else:
-            inserted += 1
-        by_id[item_id] = merged
+        for item in items:
+            item_id = str(item.get("id") or "").strip()
+            if not item_id:
+                continue
+            previous = by_id.get(item_id, {})
+            merged = {**previous, **item}
+            for field in PRESERVED_ITEM_FIELDS:
+                if field in previous and previous[field] not in (None, "", [], {}):
+                    merged[field] = previous[field]
+            if previous:
+                updated += 1
+            else:
+                inserted += 1
+            by_id[item_id] = merged
 
-    ordered = sorted(
-        by_id.values(),
-        key=lambda row: str(row.get("published_at") or row.get("fetched_at") or ""),
-        reverse=True,
-    )
-    write_jsonl(target, ordered)
-    return {
-        "content_items_file": str(target),
-        "inserted": inserted,
-        "updated": updated,
-        "total": len(ordered),
-    }
+        ordered = sorted(
+            by_id.values(),
+            key=lambda row: str(row.get("published_at") or row.get("fetched_at") or ""),
+            reverse=True,
+        )
+        write_jsonl(target, ordered)
+        return {
+            "content_items_file": str(target),
+            "inserted": inserted,
+            "updated": updated,
+            "total": len(ordered),
+        }
 
 
 def sync_wechat_content_items(*, path: str | Path = CONTENT_ITEMS_FILE) -> dict[str, Any]:
@@ -365,60 +389,61 @@ def record_feedback_event(
     feedback_events_path: str | Path | None = None,
     feedback_projection_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    target_content_items_path = Path(content_items_path) if content_items_path is not None else CONTENT_ITEMS_FILE
-    target_feedback_events_path = Path(feedback_events_path) if feedback_events_path is not None else FEEDBACK_EVENTS_FILE
-    target_feedback_projection_path = Path(feedback_projection_path) if feedback_projection_path is not None else FEEDBACK_PROJECTION_FILE
-    created_at = now_local_iso()
-    feedback = {
-        "item_id": item_id,
-        "event": event,
-        "human_decision": human_decision,
-        "feedback_note": feedback_note,
-        "suggested_action": suggested_action,
-        "channel": channel,
-        "weight": weight,
-        "created_at": created_at,
-    }
-    append_jsonl(target_feedback_events_path, feedback)
+    with CONTENT_ITEMS_LOCK:
+        target_content_items_path = Path(content_items_path) if content_items_path is not None else CONTENT_ITEMS_FILE
+        target_feedback_events_path = Path(feedback_events_path) if feedback_events_path is not None else FEEDBACK_EVENTS_FILE
+        target_feedback_projection_path = Path(feedback_projection_path) if feedback_projection_path is not None else FEEDBACK_PROJECTION_FILE
+        created_at = now_local_iso()
+        feedback = {
+            "item_id": item_id,
+            "event": event,
+            "human_decision": human_decision,
+            "feedback_note": feedback_note,
+            "suggested_action": suggested_action,
+            "channel": channel,
+            "weight": weight,
+            "created_at": created_at,
+        }
+        append_jsonl(target_feedback_events_path, feedback)
 
-    rows = read_jsonl(target_content_items_path)
-    updated_item: dict[str, Any] | None = None
-    for item in rows:
-        if item.get("id") != item_id:
-            continue
-        item["human_decision"] = human_decision
-        item["last_feedback_at"] = created_at
-        item["last_feedback_event"] = event
-        notes = item.get("feedback_notes")
-        if not isinstance(notes, list):
-            notes = []
-        if feedback_note:
-            notes.append(feedback_note)
-        item["feedback_notes"] = notes[-20:]
-        updated_item = item
-        break
-    if updated_item is not None:
-        write_jsonl(target_content_items_path, rows)
+        rows = read_jsonl(target_content_items_path)
+        updated_item: dict[str, Any] | None = None
+        for item in rows:
+            if item.get("id") != item_id:
+                continue
+            item["human_decision"] = human_decision
+            item["last_feedback_at"] = created_at
+            item["last_feedback_event"] = event
+            notes = item.get("feedback_notes")
+            if not isinstance(notes, list):
+                notes = []
+            if feedback_note:
+                notes.append(feedback_note)
+            item["feedback_notes"] = notes[-20:]
+            updated_item = item
+            break
+        if updated_item is not None:
+            write_jsonl(target_content_items_path, rows)
 
-    from .feedback_projection import build_feedback_projection
+        from .feedback_projection import build_feedback_projection
 
-    build_feedback_projection(
-        content_items_path=target_content_items_path,
-        feedback_events_path=target_feedback_events_path,
-        projection_path=target_feedback_projection_path,
-    )
+        build_feedback_projection(
+            content_items_path=target_content_items_path,
+            feedback_events_path=target_feedback_events_path,
+            projection_path=target_feedback_projection_path,
+        )
 
-    response_item = None
-    if updated_item is not None:
-        response_item = dict(updated_item)
-        content = str(response_item.pop("content_markdown", "") or "")
-        response_item["content_preview"] = summary_from_text(content, 240)
+        response_item = None
+        if updated_item is not None:
+            response_item = dict(updated_item)
+            content = str(response_item.pop("content_markdown", "") or "")
+            response_item["content_preview"] = summary_from_text(content, 240)
 
-    return {
-        "event": feedback,
-        "updated_item": response_item,
-        "item_found": updated_item is not None,
-    }
+        return {
+            "event": feedback,
+            "updated_item": response_item,
+            "item_found": updated_item is not None,
+        }
 
 
 def count_wechat_candidates() -> int:

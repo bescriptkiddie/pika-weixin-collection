@@ -1,5 +1,6 @@
 .DS_Store
-.env.local
+.env
+.env.*
 __pycache__/
 *.py[cod]
 .venv/
@@ -9,7 +10,12 @@ frontend/dist/
 
 data/.DS_Store
 data/id_info.json
+data/credentials.json
+data/crawl_policy.json
+data/crawl_schedule.json
 data/operation_logs.jsonl
+data/*.sqlite*
+data/.public-collection.lock
 data/runs/
 data/covers/
 data/markdown/

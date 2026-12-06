@@ -1,0 +1,10 @@
+[Unit]
+Description=Check DNS for initial WeChat collector certificate
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=15min
+Unit=wxcollect-tls.service
+
+[Install]
+WantedBy=timers.target

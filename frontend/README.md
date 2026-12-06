@@ -36,10 +36,7 @@ frontend/
 ├── package.json
 ├── public/
 │   ├── manifest.webmanifest
-│   ├── sw.js
 │   └── pwa-*.png
-├── scripts/
-│   └── copy-static-data.mjs
 └── src/
     ├── App.vue
     ├── main.ts
@@ -112,10 +109,6 @@ frontend/
 
 ## 生产构建
 
-`npm run build` 会执行：
+本机离线导出运行 `npm run build`，会附上本地阅读数据、封面和离线缓存脚本。部署到 B612 使用 `npm run build:b612`，启用站内登录、成员工作区、帐号管理及监听记录。B612 构建只打包网页和图标，不附带本地阅读数据、封面或缓存脚本。两种模式均输出到 `dist/`。
 
-1. `vue-tsc -b`
-2. `vite build`
-3. `node scripts/copy-static-data.mjs`
-
-构建后会把运行所需的 `data/*.json`、`data/*.jsonl` 以及存在的 `covers/` 一并复制到 `dist/data/`，便于静态部署。
+B612 使用同源网关提供 `/api/` 和 `/data/`。登录页为 `/#/login`，微信采集配置为 `/#/config`，监听记录为 `/#/monitor`。网关按登录账号分配工作区并校验管理员权限。

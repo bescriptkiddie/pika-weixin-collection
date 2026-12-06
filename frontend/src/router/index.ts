@@ -13,9 +13,15 @@ import UnifiedContentView from '@/views/UnifiedContentView.vue'
 import SourcesView from '@/views/SourcesView.vue'
 import ContentLoopView from '@/views/ContentLoopView.vue'
 
+import { checkSession, isHosted, isMember, memberPage, safeReturnPath, viewer } from '@/site/session'
+
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
+    { path: '/login', component: () => import('@/views/SiteLogin.vue') },
+    { path: '/profile', component: () => import('@/views/SiteAccount.vue') },
+    { path: '/public-collection', component: () => import('@/views/PublicCollection.vue') },
+    { path: '/monitor', component: () => import('@/views/SiteMonitor.vue') },
     {
       path: '/',
       name: 'home',
@@ -52,6 +58,15 @@ const router = createRouter({
       component: LogView,
     },
   ],
+})
+
+router.beforeEach(async to => {
+  if (!isHosted) return ['/login','/profile','/monitor','/public-collection'].includes(to.path) ? '/config' : true
+  if (!viewer.value) await checkSession()
+  if (!viewer.value && to.path !== '/login') return { path: '/login', query: { next: to.fullPath } }
+  if (viewer.value && to.path === '/login') return safeReturnPath(to.query.next)
+  if (isMember.value && !memberPage(to.path)) return '/config'
+  return true
 })
 
 export default router

@@ -15,7 +15,7 @@ class SourceConfigError(RuntimeError):
 
 def infer_source_type(url: str, requested_type: str = "auto") -> str:
     normalized = requested_type.strip().lower() if requested_type else "auto"
-    if normalized in {"bilibili_space", "bilibili_video", "podcast_feed"}:
+    if normalized in {"bilibili_space", "bilibili_video", "podcast_feed", "rss_feed"}:
         return normalized
     if normalized not in {"", "auto"}:
         raise SourceConfigError(f"不支持的信源类型：{requested_type}")
@@ -72,6 +72,8 @@ def _default_tags(source_type: str) -> list[str]:
         return ["B站", "视频转写"]
     if source_type == "podcast_feed":
         return ["播客", "外部源"]
+    if source_type == "rss_feed":
+        return ["公众号", "RSS", "外部源"]
     return ["外部源"]
 
 
@@ -180,6 +182,32 @@ def _podcast_source(
     }
 
 
+def _rss_source(
+    *,
+    url: str,
+    name: str,
+    human_reason: str,
+    tags: list[str] | None,
+    enabled: bool,
+) -> dict[str, Any]:
+    parsed = urlparse(url)
+    label = name.strip() or parsed.netloc or "文章 RSS"
+    return {
+        "id": f"rss-{safe_slug(label, 'rss', 36).lower()}-{content_hash(url)[:8]}",
+        "type": "rss_feed",
+        "name": label,
+        "url": url,
+        "enabled": enabled,
+        "human_reason": human_reason.strip() or "公众号 RSS 全文进入统一内容池，作为采集器限流期间的增量来源。",
+        "options": {
+            "max_items": 20,
+            "snapshot_raw_sources": False,
+            "tags": tags or _default_tags("rss_feed"),
+            "initial_score": 0.6,
+        },
+    }
+
+
 def build_media_source_config(
     *,
     url: str,
@@ -221,6 +249,14 @@ def build_media_source_config(
             tags=tags,
             enabled=enabled,
         )
+    if resolved_type == "rss_feed":
+        return _rss_source(
+            url=clean_url,
+            name=name,
+            human_reason=human_reason,
+            tags=tags,
+            enabled=enabled,
+        )
     raise SourceConfigError(f"不支持的信源类型：{resolved_type}")
 
 
@@ -259,7 +295,8 @@ def upsert_media_source_config(
             if not human_reason.strip() and current.get("human_reason"):
                 merged["human_reason"] = current["human_reason"]
             merged_options = {**source["options"], **current_options}
-            merged_options["transcribe"] = source["options"]["transcribe"]
+            if "transcribe" in source["options"]:
+                merged_options["transcribe"] = source["options"]["transcribe"]
             if tags is not None:
                 merged_options["tags"] = source["options"]["tags"]
             merged["options"] = merged_options

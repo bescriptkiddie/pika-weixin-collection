@@ -10,6 +10,7 @@
 //   刷新后主题偏好和隐藏列表都会恢复。
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { readingStorage } from '@/site/session'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { normalizeFeedTheme, type FeedThemeId } from '@/themes/feed-themes'
@@ -114,6 +115,6 @@ export const useConfigStore = defineStore(
   },
   {
     // persist: true 使用默认配置，将整个 store 序列化保存到 localStorage
-    persist: true,
+    persist: { storage: readingStorage },
   },
 )

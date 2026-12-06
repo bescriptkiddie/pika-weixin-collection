@@ -1,0 +1,10 @@
+[Unit]
+Description=Private WeChat collector socket for %i
+
+[Socket]
+ListenStream=/run/wxcollect-workers/%i.sock
+SocketUser=www-data
+SocketGroup=www-data
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes

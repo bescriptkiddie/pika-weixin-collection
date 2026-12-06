@@ -7,7 +7,9 @@
 # @description : 微信公众号爬虫核心类
 
 import json
+import random
 import re
+import time
 from dataclasses import asdict
 from typing import Any
 
@@ -30,13 +32,21 @@ class WechatRequest:
     因此每次使用前应确保 id_info.json 是最新的。
     """
 
-    def __init__(self, auto_login=True):
+    def __init__(self, auto_login=True, page_delay_seconds=0.0, jitter_ratio=0.0):
         self.auto_login = auto_login
         self.headers = dict(headers)
         self.headers['Cookie'] = data_manager.id_info['cookie']
         self.token = data_manager.id_info['token']
         self.session = requests.Session()
         self.session.trust_env = False
+        # 请求节奏：翻页请求之间的基础延迟（秒）与随机抖动比例，由 crawl_policy.json 下发
+        self.page_delay_seconds = max(0.0, float(page_delay_seconds or 0))
+        self.jitter_ratio = max(0.0, float(jitter_ratio or 0))
+
+    def _pace(self):
+        """翻页之间按策略睡眠：基础延迟 + 0~jitter_ratio 的随机上浮。"""
+        if self.page_delay_seconds > 0:
+            time.sleep(self.page_delay_seconds * (1 + random.uniform(0, self.jitter_ratio)))
 
     def _get_json(self, url: str, params: dict[str, Any], timeout: int) -> dict[str, Any]:
         response = self.session.get(url=url, params=params, headers=self.headers, timeout=timeout)
@@ -122,6 +132,8 @@ class WechatRequest:
         url = 'https://mp.weixin.qq.com/cgi-bin/appmsgpublish?'
         page = 0
         while True:
+            if page > 0:
+                self._pace()  # 翻页请求之间按策略延迟，避免触发 freq control
             params['begin'] = page * params['count']
             response = self._get_json(url=url, params=params, timeout=30)
 
@@ -130,8 +142,14 @@ class WechatRequest:
                 response = self._get_json(url=url, params=params, timeout=30)
                 self.session_is_overdue(response)
 
-            publish_page = json.loads(response.get('publish_page', '{}'))
-            publish_list = publish_page.get('publish_list', [])
+            if response["base_resp"].get("ret") != 0 or "publish_page" not in response:
+                raise RuntimeError("微信未返回有效的文章列表")
+            publish_page = json.loads(response["publish_page"])
+            publish_list = publish_page.get("publish_list")
+            if publish_list is None and publish_page.get("total_count") == 0:
+                publish_list = []
+            if not isinstance(publish_list, list):
+                raise RuntimeError("微信文章列表格式异常")
             if not publish_list:
                 break
 

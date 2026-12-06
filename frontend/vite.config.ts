@@ -1,51 +1,50 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
-import path from 'path'
-import fs from 'fs'
+import path from 'node:path'
+import fs from 'node:fs'
 
-export default defineConfig({
-  plugins: [
-    vue(),
-    tailwindcss(),
-    {
-      name: 'serve-data-files',
-      configureServer(server) {
-        server.middlewares.use('/data', (req, res, next) => {
-          const urlPath = (req.url || '/').replace(/^\//, '')
-          const filePath = path.resolve(__dirname, '../data', urlPath)
-          if (!fs.existsSync(filePath)) { next(); return }
-          if (filePath.endsWith('.json')) {
-            res.setHeader('Content-Type', 'application/json; charset=utf-8')
-            res.setHeader('Access-Control-Allow-Origin', '*')
-            res.end(fs.readFileSync(filePath))
-          } else if (/\.(jpg|jpeg|png|gif|webp)$/i.test(filePath)) {
-            const ext = filePath.split('.').pop()!.toLowerCase()
-            const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
-              : ext === 'png' ? 'image/png'
-              : ext === 'webp' ? 'image/webp'
-              : 'image/gif'
-            res.setHeader('Content-Type', mime)
-            res.setHeader('Cache-Control', 'public, max-age=86400')
-            res.end(fs.readFileSync(filePath))
-          } else {
-            next()
-          }
+function localArticleFiles(): Plugin {
+  const data = path.resolve(__dirname, '../data')
+  return {
+    name: 'local-article-files',
+    configureServer(server) {
+      server.middlewares.use('/data', (request, response) => {
+        const filename = (request.url || '').split('?')[0]!.slice(1)
+        const index = ['message_info.json', 'name2fakeid.json'].includes(filename)
+        const cover = /^covers\/[a-zA-Z0-9_-]{1,240}\.jpg$/.test(filename)
+        if (!index && !cover) { response.statusCode = 404; response.end(); return }
+        fs.readFile(path.join(data, filename), (err, bytes) => {
+          if (err) { response.statusCode = 404; response.end(); return }
+          response.setHeader('Content-Type', index ? 'application/json; charset=utf-8' : 'image/jpeg')
+          response.setHeader('Cache-Control', 'private, no-store')
+          response.end(bytes)
         })
-      },
+      })
     },
-  ],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
+  }
+}
+
+function hostedIcons(): Plugin {
+  return {
+    name: 'hosted-icons',
+    apply: 'build',
+    generateBundle() {
+      for (const fileName of ['manifest.webmanifest','apple-touch-icon.png','pwa-192.png','pwa-512.png','vite.svg']) {
+        this.emitFile({ type: 'asset', fileName, source: fs.readFileSync(path.resolve(__dirname, 'public', fileName)) })
+      }
     },
-  },
+  }
+}
+
+export default defineConfig(({ mode, command }) => ({
+  publicDir: mode === 'b612' && command === 'build' ? false : 'public',
+  plugins: [vue(), tailwindcss(), mode === 'b612' ? hostedIcons() : localArticleFiles()],
+  resolve: { alias: { '@': path.resolve(__dirname, './src') } },
   server: {
     proxy: {
-      '/api': {
-        target: 'http://localhost:8000',
-        changeOrigin: true,
-      },
+      '/api': 'http://127.0.0.1:8000',
+      ...(mode === 'b612' ? { '/data': 'http://127.0.0.1:8000' } : {}),
     },
   },
-})
+}))

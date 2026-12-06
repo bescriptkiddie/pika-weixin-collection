@@ -14,6 +14,7 @@
 //   ID 存为数组（方便序列化），但查询时通过 computed Set 加速（O(1) 查找）。
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { readingStorage } from '@/site/session'
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { useArticlesStore } from './articles'
@@ -119,7 +120,7 @@ export const useReadingStore = defineStore(
     // 持久化配置：指定 key 和存储方式（localStorage）
     persist: {
       key: 'wechat-reading',
-      storage: localStorage,
+      storage: readingStorage,
     },
   },
 )

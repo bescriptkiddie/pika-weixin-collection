@@ -1671,3 +1671,112 @@ def sync_podcast_feed_source(
         if bool(options.get("snapshot_raw_sources", False))
         else "",
     }
+
+
+def _rss_article_id(source_id: str, item: ET.Element, title: str, link: str) -> str:
+    guid = _xml_text(_find_child(item, "guid")) or _xml_text(_find_child(item, "id"))
+    raw_id = guid or link or title
+    return f"rss_article:{safe_slug(source_id, 'rss')}:{content_hash(raw_id)[:16]}"
+
+
+def sync_rss_feed_source(
+    source: dict[str, Any],
+    *,
+    session: requests.Session | None = None,
+    export_root: str | Path = DEFAULT_EXPORT_ROOT,
+) -> dict[str, Any]:
+    """
+    通用文章 RSS/Atom 信源（典型用途：WeWe RSS 的公众号订阅源）。
+
+    条目以 wechat_article 身份进入统一内容池，与采集器抓取的公众号文章
+    走同一条摘要/标签/导入流水线。优先使用 content:encoded 全文，
+    没有全文时退化为 description/summary 摘要。同时兼容 RSS 2.0 与 Atom。
+    """
+    session = session or _session()
+    options = source.get("options") if isinstance(source.get("options"), dict) else {}
+    max_items = int(options.get("max_items", 20))
+    fetched_at = now_local_iso()
+    feed_url = source.get("url") or ""
+    xml_text = _get_text(
+        session,
+        feed_url,
+        headers={"Accept": "application/rss+xml,application/atom+xml,application/xml,text/xml,*/*"},
+    )
+    root = ET.fromstring(xml_text)
+    channel = root.find("channel")
+    is_atom = channel is None
+    container = root if is_atom else channel
+    feed_title = _xml_text(_find_child(container, "title"), source.get("name") or source["id"])
+
+    entries = _find_children(container, "entry" if is_atom else "item")[: max(1, max_items)]
+    content_items: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for entry in entries:
+        try:
+            title = _xml_text(_find_child(entry, "title"), "未命名文章")
+            if is_atom:
+                link = ""
+                for link_el in _find_children(entry, "link"):
+                    if link_el.attrib.get("rel", "alternate") == "alternate" and link_el.attrib.get("href"):
+                        link = link_el.attrib["href"]
+                        break
+                published_raw = _xml_text(_find_child(entry, "published")) or _xml_text(_find_child(entry, "updated"))
+                full_html = _xml_text(_find_child(entry, "content"))
+                summary_html = _xml_text(_find_child(entry, "summary"))
+            else:
+                link = _xml_text(_find_child(entry, "link"), feed_url)
+                published_raw = _xml_text(_find_child(entry, "pubDate")) or _xml_text(_find_child(entry, "date"))
+                full_html = ""
+                for child in entry:
+                    if child.tag.rsplit("}", 1)[-1].lower() == "encoded" and child.text:
+                        full_html = child.text.strip()
+                        break
+                summary_html = _xml_text(_find_child(entry, "description"))
+            published_at = _pubdate_to_iso(published_raw)
+            author = _xml_text(_find_child(entry, "author")) or _xml_text(_find_child(entry, "creator"))
+            body_text = _strip_html(full_html or summary_html)
+            content_parts = [
+                f"# {title}",
+                "",
+                f"- 公众号：{feed_title}",
+                f"- 作者：{author}",
+                f"- 发布时间：{published_at}",
+                f"- 原始链接：{link}",
+                "",
+            ]
+            if body_text:
+                content_parts.extend(["## 正文" if full_html else "## 摘要", "", body_text, ""])
+            content_markdown = "\n".join(content_parts).strip()
+            item = _build_media_item(
+                item_id=_rss_article_id(source["id"], entry, title, link),
+                source=source,
+                source_type="wechat_article",
+                source_name_prefix="RSS",
+                title=title,
+                url=link,
+                author=author,
+                published_at=published_at,
+                fetched_at=fetched_at,
+                content_markdown=content_markdown,
+                metadata={
+                    "feed_url": feed_url,
+                    "feed_title": feed_title,
+                    "via": "rss_feed",
+                    "has_full_text": bool(full_html),
+                },
+            )
+            content_items.append(item)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{source.get('id')} 条目解析失败：{exc}")
+
+    return {
+        "source_id": source["id"],
+        "source_type": source["type"],
+        "items_fetched": len(content_items),
+        "raw_items": len(content_items),
+        "content_items": content_items,
+        "errors": errors,
+        "fetch_mode": "article_rss",
+        "snapshot_raw_sources": False,
+        "raw_sources_dir": "",
+    }

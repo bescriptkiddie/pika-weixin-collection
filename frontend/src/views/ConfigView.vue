@@ -12,6 +12,8 @@
 //   7. 扫码登录（无头 Chrome 截图 + 前端展示弹窗）
 // ─────────────────────────────────────────────────────────────────────────────
 
+import PublicRunForm from '@/components/collection/PublicRunForm.vue'
+import { isHosted } from '@/site/session'
 import { computed, nextTick, onUnmounted, ref } from 'vue'
 import {
   Settings,
@@ -42,7 +44,8 @@ import {
   ShieldOff,
   QrCode,
 } from 'lucide-vue-next'
-import type { CrawlStatus, CachePreview, AuthStatus, CoverRefillPreview, CoverRefillResult, CrawlScheduleStatus } from '@/types'
+import { useCrawlTask } from '@/composables/useCrawlTask'
+import type { CachePreview, AuthStatus, CoverRefillPreview, CoverRefillResult, CrawlScheduleStatus } from '@/types'
 import { useArticlesStore } from '@/stores/articles'
 import { useConfigStore } from '@/stores/config'
 
@@ -230,95 +233,13 @@ async function removeAccount(name: string) {
 }
 
 // ── 爬取任务 ─────────────────────────────────────────────────────────────────
-// 流程：点击"立即爬取" → POST /api/crawl → 后端启动后台线程
-//       → 前端每 800ms 轮询 GET /api/crawl/status → 展示进度横幅
-//       → 爬取完成后重新加载文章数据，停止轮询
-
-const defaultCrawlStatus: CrawlStatus = {
-  running: false,
-  total: 0,
-  done: 0,
-  current: '',
-  errors: [],
-  started_at: '',
-  finished_at: '',
-  new_articles: 0,
-  auth_error: false,
-}
-
-const crawlStatus = ref<CrawlStatus>({ ...defaultCrawlStatus })
-const crawlStarting = ref(false)  // 点击按钮后到后端确认启动之间的短暂 loading 状态
-const showCrawlBanner = ref(false) // 是否展示进度横幅
-let _pollTimer: ReturnType<typeof setInterval> | null = null
-
-/** 轮询爬取进度，爬取完成后自动停止并刷新数据 */
-async function fetchCrawlStatus() {
-  try {
-    const res = await fetch('/api/crawl/status')
-    if (res.ok) {
-      const data: CrawlStatus = await res.json()
-      crawlStatus.value = data
-      // 爬取完成（running=false 且有结束时间）时自动收尾
-      if (!data.running && showCrawlBanner.value && data.finished_at) {
-        await articlesStore.loadData()  // 重新加载文章数据，展示新爬取的内容
-        stopPolling()
-        // 后端在爬取结束时已更新 _auth_state，直接读缓存同步前端显示
-        await loadAuthStatus()
-      }
-    }
-  } catch { /* 忽略轮询网络错误，下次轮询会自动重试 */ }
-}
-
-function startPolling() {
-  stopPolling()
-  // 800ms 轮询一次，既不太频繁，又能捕捉到每个账号的进度变化
-  _pollTimer = setInterval(fetchCrawlStatus, 800)
-}
-
-function stopPolling() {
-  if (_pollTimer !== null) {
-    clearInterval(_pollTimer)
-    _pollTimer = null
-  }
-}
-
-async function startCrawl() {
-  crawlStarting.value = true
-  try {
-    const res = await fetch('/api/crawl', { method: 'POST' })
-    if (res.status === 409) {
-      // 后端已有爬取任务在运行（比如之前没关页面），直接接上展示进度
-      showCrawlBanner.value = true
-      startPolling()
-      return
-    }
-    if (!res.ok) {
-      const data = await res.json()
-      alert(data.detail || '启动爬取失败')
-      return
-    }
-    showCrawlBanner.value = true
-    crawlStatus.value = { ...defaultCrawlStatus, running: true, started_at: new Date().toLocaleString() }
-    // 立即查询一次，尽快拿到后端写入的 total（账号总数），
-    // 避免等第一个 800ms 轮询周期才显示进度分母
-    await fetchCrawlStatus()
-    startPolling()
-  } catch {
-    alert('无法连接到后端服务，请确认 api.py 已启动（端口 8000）')
-  } finally {
-    crawlStarting.value = false
-  }
-}
-
-/** 用户手动关闭进度横幅（不影响后台爬取任务的继续运行） */
-function dismissCrawlBanner() {
-  stopPolling()
-  showCrawlBanner.value = false
-  crawlStatus.value = { ...defaultCrawlStatus }
-}
-
-// 组件卸载时清理所有轮询定时器，避免内存泄漏
-onUnmounted(() => { stopPolling(); stopLoginPoll() })
+const {
+  status: crawlStatus, busy: crawlStarting, visible: showCrawlBanner, disabled: crawlDisabled,
+  title: crawlTitle, counts: crawlCounts, endTime: crawlEndTime, errors: crawlMessages,
+  error: crawlError, cooling, cooldownText, processed, total: targetCount, warning: crawlWarning,
+  start: startCrawl,
+} = useCrawlTask(() => articlesStore.loadData(), loadAuthStatus)
+onUnmounted(() => { stopLoginPoll() })
 
 // ── 凭证状态 ──────────────────────────────────────────────────────────────────
 
@@ -332,30 +253,62 @@ async function loadAuthStatus() {
   } catch { /* 静默 */ }
 }
 
-/** 主动探测凭证有效性（会请求微信接口） */
-async function checkAuthStatus() {
-  try {
-    const res = await fetch('/api/auth/check', { method: 'POST' })
-    if (res.ok) {
-      authStatus.value = await res.json()
-      return
-    }
-  } catch { /* 静默降级 */ }
-  // 探测失败时回退到缓存状态，至少展示已有提示
-  await loadAuthStatus()
-}
-
-// 计算凭证的综合状态
-const authLevel = computed<'ok' | 'warn' | 'error' | 'unknown'>(() => {
+const authLevel = computed(() => {
   const s = authStatus.value
   if (!s) return 'unknown'
-  if (!s.has_credentials) return 'error'
-  if (!s.valid && s.checked_at) return 'warn'
+  if (!s.has_credentials) return 'missing'
+  if (!s.checked_at || /频率|限流|限频|freq(?:uency)?[ _-]?control/i.test(s.error || '')) return 'unchecked'
+  if (!s.valid || s.error) return 'warn'
   return 'ok'
 })
 
-// 页面载入时主动探测一次；若过期可立即在配置页横幅提示
-checkAuthStatus()
+const authLabel = computed(() => ({
+  unknown: '正在读取微信登录状态…',
+  missing: '微信登录未配置',
+  unchecked: '已配置，待采集验证',
+  warn: '上次微信登录验证异常',
+  ok: '上次微信登录验证通过',
+})[authLevel.value])
+
+void loadAuthStatus()
+
+const activeProfile = ref('')
+const profileNames = ref<string[]>([])
+const profileName = ref('')
+const profileError = ref('')
+const switchingProfile = ref(false)
+
+async function loadProfiles() {
+  if (!isHosted) return
+  try {
+    const res = await fetch('/api/auth/credentials', { cache: 'no-store' })
+    if (!res.ok) throw new Error()
+    const data: { active: string; profiles: { name: string }[] } = await res.json()
+    activeProfile.value = data.active
+    profileNames.value = data.profiles.map(profile => profile.name)
+    profileError.value = ''
+  } catch { profileError.value = '读取微信登录档案失败，请刷新重试。' }
+}
+
+async function switchProfile(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const name = select.value
+  select.value = activeProfile.value
+  if (name === activeProfile.value || switchingProfile.value) return
+  switchingProfile.value = true
+  profileError.value = ''
+  try {
+    const res = await fetch('/api/auth/credentials/activate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+    })
+    if (!res.ok) throw new Error()
+    await loadProfiles()
+    await loadAuthStatus()
+  } catch { profileError.value = '切换微信登录档案失败，请重试。' }
+  finally { switchingProfile.value = false }
+}
+
+void loadProfiles()
 
 // ---------- 扫码登录 ----------
 
@@ -400,7 +353,8 @@ async function pollLoginStatus() {
         loginError.value = data.error
       } else {
         showLoginModal.value = false
-        await loadAuthStatus()
+        profileName.value = ''
+        await Promise.all([loadAuthStatus(), loadProfiles()])
       }
     }
   } catch { /* 忽略 */ }
@@ -414,10 +368,18 @@ async function startLogin() {
   qrcodeLoading.value = true
   showLoginModal.value = true
   try {
-    const res = await fetch('/api/auth/login', { method: 'POST' })
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      ...(isHosted && profileName.value.trim() ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile_name: profileName.value.trim() }),
+      } : {}),
+    })
     if (!res.ok) {
+      const payload = await res.json().catch(() => ({}))
       loginPending.value = false
-      showLoginModal.value = false
+      qrcodeLoading.value = false
+      loginError.value = typeof payload?.detail === 'string' ? payload.detail : '暂时无法生成二维码，请稍后重试。'
       return
     }
     await fetchQrcode()
@@ -431,8 +393,22 @@ async function startLogin() {
   }
 }
 
+async function cancelLogin() {
+  stopLoginPoll()
+  try {
+    await fetch('/api/auth/login/cancel', { method: 'POST' })
+  } catch { /* 忽略 */ }
+  loginPending.value = false
+  qrcodeLoading.value = false
+  qrcodeImg.value = ''
+  showLoginModal.value = false
+}
+
 function closeLoginModal() {
-  if (loginPending.value) return   // 扫码过程中不允许关闭
+  if (loginPending.value) {
+    void cancelLogin()
+    return
+  }
   showLoginModal.value = false
   stopLoginPoll()
 }
@@ -608,7 +584,7 @@ async function doCoverRefill() {
 }
 </script>
 <template>
-  <div class="app-view-shell flex h-full flex-col overflow-hidden">
+  <div class="app-view-shell flex h-full flex-col overflow-y-auto sm:overflow-hidden">
     <div class="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-background)]/80 backdrop-blur-sm px-6 py-5">
       <div class="flex items-center gap-3 mb-4">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--color-primary)]/10">
@@ -655,19 +631,21 @@ async function doCoverRefill() {
       </div>
     </div>
 
+    <PublicRunForm v-if="isHosted" compact />
+
     <!-- Auth status banner：紧凑条带，避免大块泥色底与高按钮 -->
     <div
-      v-if="authLevel !== 'ok'"
+      v-if="authLevel !== 'ok' && authLevel !== 'unchecked'"
       class="shrink-0 border-b border-[var(--color-border)] px-6 py-2"
       :class="{
-        'bg-[var(--color-destructive)]/[0.08]': authLevel === 'error',
+        'bg-[var(--color-destructive)]/[0.08]': authLevel === 'missing',
         'bg-[var(--color-muted)]/55': authLevel === 'warn',
         'bg-[var(--color-muted)]/40': authLevel === 'unknown',
       }"
     >
       <div class="flex items-center gap-3">
         <ShieldOff
-          v-if="authLevel === 'error'"
+          v-if="authLevel === 'missing'"
           class="h-4 w-4 shrink-0 text-red-600 dark:text-red-400"
           aria-hidden="true"
         />
@@ -680,14 +658,14 @@ async function doCoverRefill() {
 
         <div class="min-w-0 flex-1">
           <p class="text-sm font-medium leading-snug text-[var(--color-foreground)]">
-            {{ authLevel === 'error' ? '凭证未配置，无法爬取' : authLevel === 'warn' ? '凭证可能已过期' : '正在检测凭证…' }}
+            {{ authLabel }}
           </p>
           <p
             class="mt-0.5 truncate text-[11px] leading-4 text-[var(--color-muted-foreground)]"
             :title="authLevel === 'warn' ? (authStatus?.error || '') : undefined"
           >
-            <template v-if="authLevel === 'error'">
-              更新 <code class="rounded bg-[var(--color-muted)] px-1 py-px font-mono text-[10px]">data/id_info.json</code> 或扫码登录
+            <template v-if="authLevel === 'missing'">
+              请使用能登录微信公众平台的微信扫码。
             </template>
             <template v-else-if="authLevel === 'warn'">
               {{ authStatus?.error || 'invalid session' }}
@@ -704,6 +682,7 @@ async function doCoverRefill() {
             扫码中
           </span>
           <button
+            v-if="!isHosted"
             @click="startLogin"
             :disabled="loginPending"
             class="h-7 shrink-0 rounded-md border border-[var(--color-border)] bg-[var(--color-card)] px-2.5 text-xs font-medium text-[var(--color-foreground)] transition-colors hover:bg-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -714,9 +693,29 @@ async function doCoverRefill() {
       </div>
     </div>
 
-    <!-- Auth status OK indicator (compact, only in toolbar) -->
+    <section v-if="isHosted" class="shrink-0 border-b border-[var(--color-border)] px-4 py-2 sm:px-6">
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <label v-if="profileNames.length" class="inline-flex min-w-0 items-center gap-1.5">
+          当前微信登录档案
+          <select :value="activeProfile" :disabled="switchingProfile || loginPending || crawlStatus.running" @change="switchProfile"
+            class="max-w-44 rounded-md border border-[var(--color-border)] bg-[var(--color-card)] p-1.5">
+            <option v-for="name in profileNames" :key="name" :value="name">{{ name }}</option>
+          </select>
+        </label>
+        <label class="inline-flex min-w-0 items-center gap-1.5">扫码档案名
+          <input v-model="profileName" maxlength="40" :disabled="loginPending" placeholder="选填，如工作微信"
+            class="w-32 rounded-md border border-[var(--color-border)] bg-[var(--color-card)] p-1.5">
+        </label>
+        <button type="button" :disabled="loginPending || switchingProfile || crawlStatus.running" @click="startLogin"
+          class="rounded-md bg-[var(--color-primary)] px-3 py-1.5 font-medium text-white disabled:opacity-50">
+          {{ loginPending ? '登录中…' : '扫码登录' }}
+        </button>
+      </div>
+      <p v-if="profileName && profileNames.includes(profileName.trim())" class="mt-1 text-xs text-[var(--color-muted-foreground)]">扫码后将更新同名档案。</p>
+      <p v-if="profileError" role="alert" class="mt-1 text-xs text-red-600">{{ profileError }}</p>
+    </section>
     <!-- Toolbar -->
-    <div class="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-background)] px-6 py-3 flex items-center gap-3">
+    <div class="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-background)] px-4 py-3 flex flex-wrap items-center gap-2 sm:px-6">
       <div class="relative flex-1 max-w-sm">
         <Search class="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-muted-foreground)]" />
         <input
@@ -745,19 +744,18 @@ async function doCoverRefill() {
         <span v-if="hiddenCount > 0" class="text-orange-500 ml-1">（隐藏 {{ hiddenCount }}）</span>
       </span>
       <!-- Right actions -->
-      <div class="ml-auto flex items-center gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto">
         <!-- Auth status pill -->
         <div
           v-if="authStatus"
           class="flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--color-foreground)]"
-          :title="authLevel === 'ok'
-            ? `凭证有效，token: ${authStatus.token_hint}，文件更新于 ${authStatus.id_info_mtime}`
-            : authStatus.error || '凭证状态异常'"
+          :title="authStatus.error || authLabel"
         >
           <ShieldCheck v-if="authLevel === 'ok'" class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
           <ShieldAlert v-else-if="authLevel === 'warn'" class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+          <Clock v-else-if="authLevel === 'unchecked'" class="h-3.5 w-3.5 text-[var(--color-muted-foreground)]" />
           <ShieldOff v-else class="h-3.5 w-3.5 text-[var(--color-destructive)]" />
-          <span>{{ authLevel === 'ok' ? '凭证有效' : authLevel === 'warn' ? '可能过期' : '未配置' }}</span>
+          <span>{{ authLabel }}</span>
         </div>
 
         <button
@@ -785,12 +783,12 @@ async function doCoverRefill() {
         <!-- Crawl button -->
         <button
           @click="startCrawl"
-          :disabled="crawlStatus.running || crawlStarting"
+          :disabled="crawlDisabled"
           class="flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)] px-3 py-1.5 text-xs font-medium text-[var(--color-foreground)] hover:bg-[var(--color-accent)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Loader2 v-if="crawlStatus.running || crawlStarting" class="h-3.5 w-3.5 animate-spin" />
           <RefreshCw v-else class="h-3.5 w-3.5" />
-          {{ crawlStatus.running ? '爬取中...' : '立即爬取' }}
+          {{ crawlStatus.running ? '爬取中…' : cooling ? '冷却中' : '立即爬取' }}
         </button>
         <!-- Add account button -->
         <button
@@ -803,77 +801,38 @@ async function doCoverRefill() {
       </div>
     </div>
 
-    <!-- Crawl progress banner -->
-    <Transition name="slide-down">
-      <div
-        v-if="showCrawlBanner && !(crawlStatus.auth_error && !crawlStatus.running)"
-        class="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-card)] px-6 py-3"
-      >
-        <div class="flex items-start gap-3">
-          <!-- Icon -->
-          <div class="mt-0.5 shrink-0">
-            <Loader2 v-if="crawlStatus.running" class="h-4 w-4 animate-spin text-[var(--color-primary)]" />
-            <CircleCheck v-else-if="crawlStatus.errors.length === 0" class="h-4 w-4 text-emerald-500" />
-            <CircleX v-else class="h-4 w-4 text-orange-500" />
+    <p v-if="crawlError" role="alert" class="shrink-0 px-6 py-2 text-sm text-orange-600">{{ crawlError }}</p>
+    <section v-if="showCrawlBanner || cooling" aria-label="采集任务状态"
+      class="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-card)] px-4 py-3 sm:px-6">
+      <div v-if="showCrawlBanner" class="flex items-start gap-2">
+        <Loader2 v-if="crawlStatus.running" class="mt-1 h-4 w-4 shrink-0 animate-spin text-[var(--color-primary)]" />
+        <CircleX v-else-if="crawlWarning" class="mt-1 h-4 w-4 shrink-0 text-orange-500" />
+        <CircleCheck v-else class="mt-1 h-4 w-4 shrink-0 text-emerald-500" />
+        <div class="min-w-0 flex-1">
+          <div class="flex items-start justify-between gap-2">
+            <h2 class="text-sm font-semibold">{{ crawlTitle }}</h2>
+            <button v-if="!crawlStatus.running" type="button" aria-label="收起采集结果" @click="showCrawlBanner = false"><X class="h-4 w-4" /></button>
           </div>
-
-          <!-- Content -->
-          <div class="flex-1 min-w-0">
-            <!-- Title row -->
-            <div class="flex items-center justify-between gap-2 mb-1.5">
-              <p class="text-sm font-medium text-[var(--color-foreground)]">
-                <template v-if="crawlStatus.running">
-                  <template v-if="crawlStatus.current">
-                    正在爬取
-                    <span class="text-[var(--color-primary)]">「{{ crawlStatus.current }}」</span>
-                    <span class="text-[var(--color-muted-foreground)] font-normal ml-1">（{{ crawlStatus.done }}/{{ crawlStatus.total }}）</span>
-                  </template>
-                  <template v-else-if="crawlStatus.total > 0">
-                    正在准备爬取账号列表
-                    <span class="text-[var(--color-muted-foreground)] font-normal ml-1">（共 {{ crawlStatus.total }} 个）</span>
-                  </template>
-                  <template v-else>
-                    正在启动爬取任务…
-                  </template>
-                </template>
-                <template v-else-if="crawlStatus.finished_at">
-                  爬取完成 — 新增 <span class="text-emerald-500">{{ crawlStatus.new_articles }}</span> 篇文章
-                  <span v-if="crawlStatus.errors.length > 0" class="text-orange-500 ml-1">，{{ crawlStatus.errors.length }} 个账号失败</span>
-                </template>
-              </p>
-              <button
-                v-if="!crawlStatus.running"
-                @click="dismissCrawlBanner"
-                class="shrink-0 flex h-5 w-5 items-center justify-center rounded-md text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] hover:text-[var(--color-foreground)] transition-colors"
-              >
-                <X class="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            <!-- Progress bar -->
-            <div v-if="crawlStatus.total > 0" class="h-1.5 w-full rounded-full bg-[var(--color-muted)] overflow-hidden">
-              <div
-                class="h-full rounded-full transition-all duration-500"
-                :class="crawlStatus.running ? 'bg-[var(--color-primary)]' : crawlStatus.errors.length === 0 ? 'bg-emerald-500' : 'bg-orange-400'"
-                :style="{ width: `${Math.round((crawlStatus.done / crawlStatus.total) * 100)}%` }"
-              />
-            </div>
-
-            <!-- Error list (collapsed) -->
-            <div v-if="!crawlStatus.running && crawlStatus.errors.length > 0" class="mt-2 space-y-0.5">
-              <p
-                v-for="err in crawlStatus.errors"
-                :key="err"
-                class="text-xs text-orange-500 truncate"
-              >{{ err }}</p>
-            </div>
+          <p class="mt-1 text-xs">{{ crawlCounts }} · 新增 {{ crawlStatus.new_articles }} 篇文章</p>
+          <p v-if="crawlEndTime" class="mt-1 text-xs text-[var(--color-muted-foreground)]">
+            {{ crawlStatus.result?.interrupted_count ? '记录中断时间' : crawlStatus.result?.rate_limited ? '本轮停止时间' : '本轮结束时间' }} {{ crawlEndTime }}
+          </p>
+          <div v-if="crawlStatus.running && targetCount > 0" role="progressbar" aria-label="已处理公众号"
+            :aria-valuenow="processed" :aria-valuemax="targetCount" aria-valuemin="0"
+            class="mt-2 h-1.5 w-full rounded-full bg-[var(--color-muted)]">
+            <div class="h-full rounded-full bg-[var(--color-primary)]" :style="{ width: (processed / targetCount * 100) + '%' }" />
           </div>
+          <details v-if="crawlMessages.length" class="mt-2 text-xs">
+            <summary class="cursor-pointer text-[var(--color-muted-foreground)]">查看任务详情</summary>
+            <p v-for="message in crawlMessages" :key="message" class="mt-1 break-words">{{ message }}</p>
+          </details>
         </div>
       </div>
-    </Transition>
+      <p v-if="cooldownText" class="mt-1 text-xs leading-5 text-[var(--color-muted-foreground)]">{{ cooldownText }}</p>
+    </section>
 
     <!-- Account grid -->
-    <div class="flex-1 overflow-y-auto px-6 py-6">
+    <div class="shrink-0 px-6 py-6 sm:min-h-0 sm:flex-1 sm:overflow-y-auto">
       <div v-if="articlesStore.loading" class="flex items-center justify-center py-24 gap-3">
         <div class="h-6 w-6 animate-spin rounded-full border-2 border-[var(--color-primary)] border-t-transparent" />
         <span class="text-sm text-[var(--color-muted-foreground)]">加载中...</span>
@@ -1026,7 +985,7 @@ async function doCoverRefill() {
                 </div>
 
                 <p class="text-[11px] text-[var(--color-muted-foreground)] leading-relaxed">
-                  需要后端服务运行中（<code class="bg-[var(--color-muted)] px-1 py-0.5 rounded">uvicorn api:app --reload</code>）且微信 token/cookie 有效。
+                  请先扫码登录微信公众平台，再搜索要监听的公众号。
                 </p>
               </div>
             </div>
@@ -1420,8 +1379,8 @@ async function doCoverRefill() {
                 <h3 class="text-sm font-semibold text-[var(--color-foreground)]">扫码登录微信公众平台</h3>
               </div>
               <button
-                v-if="!loginPending"
                 @click="closeLoginModal"
+                :title="loginPending ? '取消扫码' : '关闭'"
                 class="rounded-md p-1 text-[var(--color-muted-foreground)] hover:bg-[var(--color-muted)] transition-colors"
               >
                 <X class="h-4 w-4" />
@@ -1457,18 +1416,28 @@ async function doCoverRefill() {
 
               <div v-if="!loginError" class="text-center space-y-1">
                 <p class="text-sm text-[var(--color-foreground)]">用微信扫一扫登录</p>
-                <p class="text-xs text-[var(--color-muted-foreground)]">登录后 token 和 cookie 将自动保存</p>
+                <p class="text-xs text-[var(--color-muted-foreground)]">扫码成功后即可搜索公众号和采集文章。</p>
                 <p v-if="qrcodeAt" class="text-xs text-[var(--color-muted-foreground)] opacity-60">截图更新于 {{ qrcodeAt }}</p>
               </div>
 
-              <!-- 出错后可重试 -->
-              <button
-                v-if="loginError"
-                @click="startLogin"
-                class="rounded-lg bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-white hover:opacity-90 transition-opacity"
-              >
-                重新尝试
-              </button>
+              <!-- 出错后可重试 / 扫码中可取消 -->
+              <div class="flex items-center gap-2">
+                <button
+                  v-if="loginPending"
+                  type="button"
+                  @click="cancelLogin"
+                  class="rounded-lg border border-[var(--color-border)] px-4 py-2 text-xs font-medium text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] transition-colors"
+                >
+                  取消扫码
+                </button>
+                <button
+                  v-if="loginError"
+                  @click="startLogin"
+                  class="rounded-lg bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-white hover:opacity-90 transition-opacity"
+                >
+                  重新尝试
+                </button>
+              </div>
             </div>
           </div>
         </div>

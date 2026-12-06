@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore and reconcile WeChat collector workers
+
+[Timer]
+OnBootSec=3s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=wxcollect-provision.service
+
+[Install]
+WantedBy=timers.target

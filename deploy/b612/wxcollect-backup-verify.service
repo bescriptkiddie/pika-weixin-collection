@@ -1,0 +1,19 @@
+[Unit]
+Description=Disposable restore drill for latest WeChat collector backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/wxcollect/site/wxcollect_backup.py verify-latest
+TimeoutStartSec=600
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/wxcollect
+SyslogIdentifier=wxcollect-backup-verify

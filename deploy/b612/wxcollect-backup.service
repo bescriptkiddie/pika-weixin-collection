@@ -1,0 +1,21 @@
+[Unit]
+Description=Consistent private backup for WeChat collector accounts and articles
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/wxcollect/site/wxcollect_backup.py backup --keep 14
+TimeoutStartSec=600
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+# SQLite WAL mode requires parent directory write access to create -shm when absent,
+# even when opening the database itself with ?mode=ro.
+ReadWritePaths=/var/backups/wxcollect /var/lib/wxcollect-identity /var/lib/wxcollect /var/lib/wxcollect-members /var/lib/wxcollect-audit
+SyslogIdentifier=wxcollect-backup

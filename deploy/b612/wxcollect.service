@@ -1,0 +1,29 @@
+[Unit]
+Description=WeChat public account article collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=wxcollect
+Group=wxcollect
+UMask=0077
+WorkingDirectory=/opt/wxcollect/backend
+Environment=PATH=/opt/wxcollect/bin:/usr/local/bin:/usr/bin:/bin
+Environment=WXCOLLECT_ACCOUNT=pika
+Environment=WXCOLLECT_AUDIT_DB=/var/lib/wxcollect-audit/pika/monitor.sqlite3
+Environment=HOME=/var/lib/wxcollect
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/wxcollect/venv/bin/uvicorn server:app --host 127.0.0.1 --port 43138 --no-access-log
+Restart=on-failure
+RestartSec=4
+MemoryHigh=650M
+MemoryMax=900M
+TasksMax=256
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/wxcollect /var/lib/wxcollect-audit/pika -/run/wxcollect-qr
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

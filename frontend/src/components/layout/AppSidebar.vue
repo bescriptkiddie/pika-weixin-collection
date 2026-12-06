@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { Database, Settings, ScrollText, ChevronLeft, ChevronRight, Workflow, Radio, BarChart3 } from 'lucide-vue-next'
+import { isHosted, isMember, memberPage } from '@/site/session'
+import { Link as LinkIcon, Activity, UserRound, Database, Settings, ScrollText, ChevronLeft, ChevronRight, Workflow, Radio, BarChart3 } from 'lucide-vue-next'
 import { useArticlesStore } from '@/stores/articles'
 import { useConfigStore } from '@/stores/config'
 import { useContentItemsStore } from '@/stores/contentItems'
@@ -26,15 +27,18 @@ const articlesStore = useArticlesStore()
 const configStore = useConfigStore()
 const contentItemsStore = useContentItemsStore()
 
-const navItems = [
+const allNavItems = [
   { name: '内容池', icon: Database, path: '/' },
   { name: '公众号', icon: Radio, path: '/feed' },
   { name: '信源', icon: Radio, path: '/sources' },
   { name: '闭环', icon: Workflow, path: '/loop' },
   { name: '统计', icon: BarChart3, path: '/stats' },
   { name: '配置', icon: Settings, path: '/config' },
-  { name: '日志', icon: ScrollText, path: '/logs' },
+  ...(isHosted ? [{ name: '公开链接采集', icon: LinkIcon, path: '/public-collection' }, { name: '监听记录', icon: Activity, path: '/monitor' }, { name: '我的账号', icon: UserRound, path: '/profile' }] : []),
+  { name: '操作日志', icon: ScrollText, path: '/logs' },
 ]
+
+const navItems = computed(() => allNavItems.filter(item => !isMember.value || memberPage(item.path)))
 
 const visibleAccounts = computed(() =>
   articlesStore.accounts

@@ -1,0 +1,27 @@
+[Unit]
+Description=WeChat collector accounts and monitoring dashboard
+After=network.target
+
+[Service]
+User=wxidentity
+Group=wxidentity
+UMask=0077
+StateDirectory=wxcollect-identity
+StateDirectoryMode=0700
+WorkingDirectory=/opt/wxcollect/site
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=WX_WORKER_SOCKET_DIR=/run/wxcollect-workers
+Environment=WX_PROVISION_SIGNAL=/var/lib/wxcollect-identity/provision.signal
+Environment=WX_ALLOW_LOCAL_TUNNEL=1
+ExecStart=/opt/wxcollect/venv/bin/uvicorn site_server:app --host 127.0.0.1 --port 43140 --no-access-log --no-proxy-headers
+NoNewPrivileges=true
+MemoryHigh=128M
+MemoryMax=220M
+TasksMax=64
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

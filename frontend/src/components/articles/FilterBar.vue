@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isMember } from '@/site/session'
 import { ref, computed } from 'vue'
 import { Search, X, SlidersHorizontal, LayoutGrid, List, Bookmark, BookmarkCheck, Circle, Download } from 'lucide-vue-next'
 import { useArticlesStore } from '@/stores/articles'
@@ -205,7 +206,7 @@ const activeFilters = computed(() => {
       </button>
 
       <!-- Export -->
-      <div class="relative hidden sm:block">
+      <div v-if="!isMember" class="relative hidden sm:block">
         <button
           type="button"
           @click="exportMenuOpen = !exportMenuOpen"

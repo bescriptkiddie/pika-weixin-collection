@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily backup timer for WeChat collector
+
+[Timer]
+OnCalendar=*-*-* 03:35:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=wxcollect-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build && node scripts/copy-static-data.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:b612": "vue-tsc -b && vite build --mode b612"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.2.1",

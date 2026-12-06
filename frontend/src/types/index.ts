@@ -88,7 +88,22 @@ export interface CrawlScheduleStatus {
   last_message: string
 }
 
+export interface CrawlResult {
+  task_id: string
+  target_count: number
+  failed_count: number
+  skipped_count: number
+  completed_count: number
+  interrupted_count: number
+  pending_count: number
+  running_count: number
+  partial_count: number
+  rate_limited: boolean
+  cooldown_until: string | null
+}
+
 export interface CrawlStatus {
+  result?: CrawlResult | null
   running: boolean
   total: number
   done: number

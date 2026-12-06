@@ -1,0 +1,43 @@
+# B612 公众号采集站
+
+打开[采集配置页](https://wxcollect.ocworld.online/#/config)，使用站内账号登录。管理员 `pika` 的访问凭据保存在本机 `~/.config/wxcollect/访问凭据.txt`。
+
+## 账号、多租户隔离与资源护栏
+
+1. 站主在[账号管理](https://wxcollect.ocworld.online/#/profile)创建、停用或启用成员，也可以重置成员密码。停用或重置密码会立即撤销该成员已有的登录会话。
+2. 每个成员运行在独立的低权限系统用户与挂载命名空间（`wxcollect-member@<用户名>.service`），由 `wxcollect-member@<用户名>.socket` 按需唤醒；未开启定时任务且空闲满 20 分钟后进程自动退出释放内存，下次访问自动无感拉起。
+3. 成员工作进程统一归入 `wxcollect-members.slice`（总内存上限 `1200M`，单成员上限 `700M`），管理员采集服务与身份服务均设独立内存与进程数护栏，防止无 Swap 主机因高并发触发系统级 OOM。
+4. 微信扫码登录（无头 Chrome）使用独立临时用户目录与精简内存参数，支持前端随时点击「取消扫码」立即回收浏览器，并通过 `/run/wxcollect-qr/slot-0.lock` 全局文件锁限制并发浏览器实例数。
+5. 在[监听日志](https://wxcollect.ocworld.online/#/monitor)可切换当前监听与采集历史；管理员可筛选全部或指定账号，成员仅可见自身记录。
+
+## 公开链接采集、去重防呆与正文库
+
+在[公开链接采集](https://wxcollect.ocworld.online/#/public-collection)输入公众号全名即可采集，不依赖微信后台会话：
+
+- **统一正文库**：顶部可一键切换「采集任务」与「已存正文库」，按公众号或关键词直接检索并阅读所有已核验保存的正文，无需逐个翻找历史任务。
+- **免费直抓优先 + 同题去重 + 失效源熔断**：站内已存同链接正文直接复用；新链接先由服务器直抓微信原文。仅在直抓受限且预算大于 0 时才考虑调用 Monid（单次固定核价 `$0.01`）。调用前自动剥离媒体转载后缀（如 `-虎嗅网`）并比对公开正文库及公众号后台采集库，已有同题正文自动跳过扣费；同一转载来源若近期连续出现无效原链亦自动熔断跳过扣费。
+- **单轮 + 每日 + 每月三级额度上限**：除单轮 `0–0.05` 美元上限外，内置每日（默认 `$0.20`）与每月（默认 `$2.00`）累计额度硬上限，前端实时展示今日/本月已用金额与剩余可用上限。
+- **每日免费自动巡检**：支持在公开链接采集页开启每日错峰自动巡检（附带随机抖动间隔，固定 `0` 美元仅走免费公开检索与直抓）。
+
+## 自动热备与恢复演练
+
+- `wxcollect-backup.timer` 每日凌晨自动将身份库、各账号审计库、公开正文库及非敏感订阅/文章索引在线热备至 `/var/backups/wxcollect`（权限 `0700`，自动排除微信实时 Cookie 凭据，默认保留最近 14 份快照）。
+- `wxcollect-backup-verify.timer` 每周（及每次部署时）将最新备份完整复制到一次性隔离目录，逐文件校验 SHA-256、`PRAGMA integrity_check`、`foreign_key_check` 与账号归属一致性，结果写入 `/var/backups/wxcollect/backup-status.json`。
+
+## 运行位置与一键部署
+
+| 项目 | 位置 |
+| --- | --- |
+| 网页静态资源 | `/var/www/wxcollect/current`（指向 `releases/<时间戳>`）；构建命令 `npm run build:b612` |
+| 站内身份与配给 | `wxcollect-identity.service`、`wxcollect-provision.service`，代码 `/opt/wxcollect/site`，库 `/var/lib/wxcollect-identity/identity.sqlite3` |
+| 管理员采集器 | `wxcollect.service`，代码 `/opt/wxcollect/backend`，数据 `/var/lib/wxcollect/data` |
+| 成员采集器 | `wxcollect-member@<用户名>.socket` / `.service`（归属 `wxcollect-members.slice`），数据 `/var/lib/wxcollect-members/<用户名>/home/data` |
+| 审计库与热备 | 审计库 `/var/lib/wxcollect-audit/<用户名>/monitor.sqlite3`；私有热备 `/var/backups/wxcollect` |
+| 网关与证书 | `/etc/nginx/snippets/wxcollect-app.conf`（启用 HTTPS HSTS）、`wxcollect-routing.conf`、`certbot.timer` 自动续期 |
+
+仓库已归拢完整前后端与部署配置，无需额外手工打补丁。在仓库根目录执行以下命令即可跑完全量测试、构建前端、原子发布并完成热备与恢复校验：
+
+```sh
+chmod +x deploy/b612/deploy.sh
+WXCOLLECT_SSH_HOST=<服务器SSH目标> ./deploy/b612/deploy.sh
+```

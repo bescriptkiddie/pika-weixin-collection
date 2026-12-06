@@ -20,7 +20,7 @@ from .store import (
     upsert_content_items,
     write_jsonl,
 )
-from .media_sources import sync_bilibili_space_source, sync_bilibili_video_source, sync_podcast_feed_source
+from .media_sources import sync_bilibili_space_source, sync_bilibili_video_source, sync_podcast_feed_source, sync_rss_feed_source
 
 DEFAULT_EXPORT_ROOT = DATA_DIR / "llm_wiki" / "wechat_oa"
 RAW_GITHUB_ROOT = Path("raw") / "sources" / "github"
@@ -465,6 +465,8 @@ def sync_external_sources(
                 result = sync_bilibili_video_source(source, export_root=export_root)
             elif source_type == "podcast_feed":
                 result = sync_podcast_feed_source(source, export_root=export_root)
+            elif source_type == "rss_feed":
+                result = sync_rss_feed_source(source, export_root=export_root)
             else:
                 skipped += 1
                 errors.append(f"暂不支持来源类型 {source_type}：{source.get('id')}")

@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { isHosted, isMember, viewer } from '@/site/session'
 import { Menu } from 'lucide-vue-next'
 import AppSidebar from '@/components/layout/AppSidebar.vue'
 import { useArticlesStore } from '@/stores/articles'
@@ -15,17 +17,22 @@ const mobileSidebarOpen = ref(false)
 const selectedAccount = ref('')
 const selectedSourceType = ref('')
 
+const route = useRoute()
+watch(() => route.fullPath, () => { mobileSidebarOpen.value = false })
+
 onMounted(async () => {
+  if (isHosted && !viewer.value) return
   configStore.initTheme()
   await Promise.all([
     articlesStore.loadData(),
-    contentItemsStore.loadAll(),
+    isMember.value ? Promise.resolve() : contentItemsStore.loadAll(),
   ])
 })
 </script>
 
 <template>
-  <div class="flex h-screen overflow-hidden bg-[var(--color-background)] text-[var(--color-foreground)]">
+  <router-view v-if="isHosted && route.path === '/login'" />
+  <div v-else class="flex h-screen overflow-hidden bg-[var(--color-background)] text-[var(--color-foreground)]">
     <div
       v-if="mobileSidebarOpen"
       class="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm md:hidden"
@@ -47,6 +54,7 @@ onMounted(async () => {
     <main class="flex-1 overflow-hidden flex flex-col min-w-0">
       <div class="flex md:hidden h-12 shrink-0 items-center gap-3 border-b border-[var(--color-border)] px-4">
         <button
+          aria-label="打开导航"
           @click="mobileSidebarOpen = true"
           class="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] hover:text-[var(--color-foreground)] transition-colors"
         >

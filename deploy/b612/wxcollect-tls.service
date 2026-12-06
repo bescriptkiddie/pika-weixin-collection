@@ -1,0 +1,7 @@
+[Unit]
+Description=Activate HTTPS for the WeChat collector when public DNS is ready
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/etc/wxcollect/activate-tls.sh

@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile WeChat collector workers with site accounts
+After=local-fs.target
+ConditionPathExists=/var/lib/wxcollect-identity/identity.sqlite3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/wxcollect/site/provision.py
+UMask=0022
+TimeoutStartSec=5min
