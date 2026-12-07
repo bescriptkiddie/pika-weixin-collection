@@ -20,6 +20,7 @@ const router = createRouter({
   routes: [
     { path: '/login', component: () => import('@/views/SiteLogin.vue') },
     { path: '/profile', component: () => import('@/views/SiteAccount.vue') },
+    { path: '/mcp', component: () => import('@/views/SiteMcp.vue') },
     { path: '/public-collection', component: () => import('@/views/PublicCollection.vue') },
     { path: '/monitor', component: () => import('@/views/SiteMonitor.vue') },
     {
@@ -61,7 +62,7 @@ const router = createRouter({
 })
 
 router.beforeEach(async to => {
-  if (!isHosted) return ['/login','/profile','/monitor','/public-collection'].includes(to.path) ? '/config' : true
+  if (!isHosted) return ['/login','/profile','/mcp','/monitor','/public-collection'].includes(to.path) ? '/config' : true
   if (!viewer.value) await checkSession()
   if (!viewer.value && to.path !== '/login') return { path: '/login', query: { next: to.fullPath } }
   if (viewer.value && to.path === '/login') return safeReturnPath(to.query.next)

@@ -17,8 +17,10 @@ import api as backend_api
 from api import app
 import public_collection
 from public_collection import router as public_collection_router
+from mcp_server import router as mcp_router
 
 app.include_router(public_collection_router)
+app.include_router(mcp_router)
 
 DATA = Path("/var/lib/wxcollect/data")
 COVER_NAME = re.compile(r"[a-zA-Z0-9_-]{1,240}[.]jpg")
@@ -90,7 +92,7 @@ async def worker_permissions(request: Request, call_next):
     _last_request_at = time.monotonic()
     path = request.url.path
     if os.environ.get("WXCOLLECT_ACCOUNT", "pika") != "pika":
-        if not (MEMBER_API.fullmatch(path) or path.startswith("/data/")):
+        if not (MEMBER_API.fullmatch(path) or path in ("/mcp", "/mcp/") or path.startswith("/data/")):
             return JSONResponse({"detail": "此功能仅对站点管理员开放。"}, 403)
     return await call_next(request)
 

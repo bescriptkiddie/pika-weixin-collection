@@ -205,6 +205,89 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/site/register", {"username": "ext_user5", "password": "valid-password-5"}).status_code, 403)
         self.call("PATCH", "/api/site/registration", {"registration_open": True}, admin)
 
+    def test_mcp_tokens_and_bearer_auth(self):
+        admin = self.token("pika", "old-password")
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(str(self.sockets / "mcp_member.sock"))
+        self.addCleanup(sock.close)
+        self.assertEqual(
+            self.call("POST", "/api/site/users", {"username": "mcp_member", "password": "mcp-password-1"}, admin).status_code,
+            201,
+        )
+        member = self.token("mcp_member", "mcp-password-1")
+
+        listing0 = self.call("GET", "/api/site/mcp-tokens", token=member).json()
+        self.assertEqual(listing0["endpoint"], ORIGIN + "/mcp")
+        self.assertEqual(listing0["username"], "mcp_member")
+        self.assertEqual(listing0["tokens"], [])
+
+        created = self.call("POST", "/api/site/mcp-tokens", {"name": "WorkBuddy-Mac"}, member)
+        self.assertEqual(created.status_code, 201, created.text)
+        body = created.json()
+        raw_key = body["token"]
+        self.assertTrue(raw_key.startswith("wxc_"))
+        self.assertEqual(len(raw_key), 47)
+
+        # Plaintext key is hashed in SQLite, never stored raw, and never returned in subsequent GET list
+        with sqlite3.connect(self.db) as conn:
+            stored_digests = [r[0] for r in conn.execute("SELECT digest FROM mcp_tokens")]
+            self.assertNotIn(raw_key, stored_digests)
+        listing1 = self.call("GET", "/api/site/mcp-tokens", token=member).json()
+        self.assertEqual(len(listing1["tokens"]), 1)
+        self.assertNotIn("token", listing1["tokens"][0])
+
+        # /internal/authorize-mcp validates Bearer token without Cookie
+        unauth = requests.get(self.url + "/internal/authorize-mcp", timeout=5)
+        self.assertEqual(unauth.status_code, 401)
+        bad_auth = requests.get(
+            self.url + "/internal/authorize-mcp",
+            headers={"Authorization": "Bearer wxc_" + "A" * 43},
+            timeout=5,
+        )
+        self.assertEqual(bad_auth.status_code, 401)
+
+        ok_auth = requests.get(
+            self.url + "/internal/authorize-mcp",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            timeout=5,
+        )
+        self.assertEqual(
+            (ok_auth.status_code, ok_auth.headers["X-Wx-Account"], ok_auth.headers["X-Wx-Role"]),
+            (204, "mcp_member", "member"),
+        )
+        listing2 = self.call("GET", "/api/site/mcp-tokens", token=member).json()
+        self.assertIsNotNone(listing2["tokens"][0]["last_used_at"])
+
+        # Cross-user deletion must return 404 and leave member's token intact
+        self.assertEqual(self.call("DELETE", f"/api/site/mcp-tokens/{body['id']}", token=admin).status_code, 404)
+
+        # Enforce 5-token per-user cap
+        for idx in range(4):
+            r = self.call("POST", "/api/site/mcp-tokens", {"name": f"Client-{idx}"}, member)
+            self.assertEqual(r.status_code, 201, r.text)
+        cap_hit = self.call("POST", "/api/site/mcp-tokens", {"name": "Overflow"}, member)
+        self.assertEqual(cap_hit.status_code, 409)
+
+        # Disabling user immediately blocks MCP Bearer token
+        self.assertEqual(self.call("PATCH", "/api/site/users/mcp_member", {"enabled": False}, admin).status_code, 200)
+        disabled_auth = requests.get(
+            self.url + "/internal/authorize-mcp",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            timeout=5,
+        )
+        self.assertEqual(disabled_auth.status_code, 401)
+
+        # Re-enable and revoke token
+        self.assertEqual(self.call("PATCH", "/api/site/users/mcp_member", {"enabled": True}, admin).status_code, 200)
+        member = self.token("mcp_member", "mcp-password-1")
+        self.assertEqual(self.call("DELETE", f"/api/site/mcp-tokens/{body['id']}", token=member).status_code, 204)
+        revoked_auth = requests.get(
+            self.url + "/internal/authorize-mcp",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            timeout=5,
+        )
+        self.assertEqual(revoked_auth.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

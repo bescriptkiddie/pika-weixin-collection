@@ -39,6 +39,8 @@ DEFAULT_MAX_MEMBERS = int(os.environ.get("WX_MAX_MEMBERS", "60"))
 NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 REGISTER_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{2,31}$"
 RESERVED_NAMES = {"pika", "admin", "root", "system", "all", "wxcollect", "wxidentity"}
+MCP_TOKEN_PATTERN = re.compile(r"^wxc_[A-Za-z0-9_-]{43}$")
+MAX_MCP_TOKENS_PER_USER = 5
 
 
 class Payload(BaseModel):
@@ -74,6 +76,10 @@ class RegistrationSettings(Payload):
     registration_open: bool | None = None
     invite_code: SecretStr | None = Field(default=None, max_length=64)
     max_members: int | None = Field(default=None, ge=1, le=500)
+
+
+class NewMcpToken(Payload):
+    name: str = Field(default="WorkBuddy", min_length=1, max_length=40)
 
 
 @contextmanager
@@ -115,6 +121,16 @@ def initialize():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS mcp_tokens (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL REFERENCES users(username),
+                name TEXT NOT NULL,
+                prefix TEXT NOT NULL,
+                digest TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS mcp_token_user ON mcp_tokens(username);
         """)
         with database(write=True) as wconn:
             for k, v in (
@@ -411,6 +427,100 @@ def authorize(request: Request):
     with database() as conn:
         row = current_user(conn, request)
         return Response(status_code=204, headers={"X-Wx-Account": row["username"], "X-Wx-Role": row["role"]})
+
+
+def parse_bearer_mcp_token(request: Request) -> str:
+    raw_auth = (request.headers.get("authorization") or "").strip()
+    if not raw_auth:
+        raise HTTPException(401, "缺少 Authorization: Bearer <MCP密钥> 请求头。")
+    parts = raw_auth.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not MCP_TOKEN_PATTERN.fullmatch(parts[1].strip()):
+        raise HTTPException(401, "MCP 密钥格式无效。")
+    return parts[1].strip()
+
+
+@app.get("/internal/authorize-mcp")
+def authorize_mcp(request: Request):
+    token = parse_bearer_mcp_token(request)
+    token_digest = digest(token)
+    ip = client_ip(request)
+    now = int(time.time())
+    with database() as conn:
+        row = conn.execute("""
+            SELECT t.id, t.last_used_at, u.username, u.role
+            FROM mcp_tokens t JOIN users u ON u.username=t.username
+            WHERE t.digest=? AND u.enabled=1
+        """, (token_digest,)).fetchone()
+    if row is None:
+        with database(write=True) as wconn:
+            charge_window_limit(wconn, "mcp-fail/" + ip, 60, LOGIN_WINDOW, "无效密钥尝试过多，请稍后再试。")
+        raise HTTPException(401, "MCP 密钥无效或所属账号已停用。")
+    if WORKER_SOCKET_DIR and row["role"] != "admin" and not wait_for_worker(row["username"]):
+        raise HTTPException(503, "账号采集工作区正在唤醒，请稍后重试。", headers={"Retry-After": "3"})
+    if row["last_used_at"] is None or now - int(row["last_used_at"]) >= 60:
+        try:
+            with database(write=True) as wconn:
+                wconn.execute("UPDATE mcp_tokens SET last_used_at=? WHERE id=?", (now, row["id"]))
+        except sqlite3.Error:
+            pass
+    return Response(status_code=204, headers={"X-Wx-Account": row["username"], "X-Wx-Role": row["role"]})
+
+
+@app.get("/api/site/mcp-tokens")
+def list_mcp_tokens(request: Request):
+    with database() as conn:
+        actor = current_user(conn, request)
+        rows = conn.execute("""
+            SELECT id, name, prefix, created_at, last_used_at
+            FROM mcp_tokens WHERE username=? ORDER BY created_at DESC, id DESC
+        """, (actor["username"],)).fetchall()
+        return {
+            "endpoint": ORIGIN + "/mcp",
+            "username": actor["username"],
+            "max_tokens": MAX_MCP_TOKENS_PER_USER,
+            "tokens": [dict(r) for r in rows],
+        }
+
+
+@app.post("/api/site/mcp-tokens", status_code=201)
+def create_mcp_token(data: NewMcpToken, request: Request):
+    clean_name = re.sub(r"[\x00-\x1f\x7f]+", "", data.name).strip()
+    if not clean_name:
+        raise HTTPException(422, "请填写密钥备注名称。")
+    raw_token = "wxc_" + secrets.token_urlsafe(32)
+    token_id = secrets.token_hex(8)
+    prefix = raw_token[:10] + "…" + raw_token[-4:]
+    now = int(time.time())
+    with database(write=True) as conn:
+        actor = current_user(conn, request)
+        existing = conn.execute("SELECT COUNT(*) FROM mcp_tokens WHERE username=?", (actor["username"],)).fetchone()[0]
+        if existing >= MAX_MCP_TOKENS_PER_USER:
+            raise HTTPException(409, f"最多同时保留 {MAX_MCP_TOKENS_PER_USER} 个 MCP 密钥，请先撤销旧密钥。")
+        conn.execute(
+            "INSERT INTO mcp_tokens(id, username, name, prefix, digest, created_at, last_used_at) VALUES (?,?,?,?,?,?,NULL)",
+            (token_id, actor["username"], clean_name, prefix, digest(raw_token), now),
+        )
+    return {
+        "id": token_id,
+        "name": clean_name,
+        "prefix": prefix,
+        "created_at": now,
+        "last_used_at": None,
+        "token": raw_token,
+        "endpoint": ORIGIN + "/mcp",
+    }
+
+
+@app.delete("/api/site/mcp-tokens/{token_id}", status_code=204)
+def delete_mcp_token(token_id: str, request: Request):
+    if not re.fullmatch(r"[0-9a-f]{16}", token_id):
+        raise HTTPException(404, "MCP 密钥不存在。")
+    with database(write=True) as conn:
+        actor = current_user(conn, request)
+        removed = conn.execute("DELETE FROM mcp_tokens WHERE id=? AND username=?", (token_id, actor["username"])).rowcount
+        if not removed:
+            raise HTTPException(404, "MCP 密钥不存在。")
+    return Response(status_code=204)
 
 
 @app.get("/api/site/users")

@@ -1,0 +1,1178 @@
+"""Stateless MCP Streamable HTTP server exposing isolated per-user WeChat article tools.
+
+Designed for Tencent WorkBuddy (`type: "streamable-http"`) and standard MCP clients:
+- Stateless session handling across systemd socket sleep/wake cycles (`Mcp-Session-Id` echoed or issued, never 404'd)
+- `GET /mcp` returns 405 Method Not Allowed per MCP Streamable HTTP spec so idle SSE streams cannot pin member RAM
+- Blocking collection/HTTP work runs in worker threads (`asyncio.to_thread`) without stalling uvicorn's event loop
+- Strictly scoped to the current worker's `/var/lib/wxcollect/data` workspace; external members never touch paid Monid keys
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import secrets
+import time
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+
+import api as backend_api
+from audit import has_body, public_article_url
+from monid_reader import monid_configured
+import public_collection
+from public_collection import article_id, clean_article_title, stamp, titles_equivalent
+from public_discovery import canonical_article
+from public_reader import read_wechat_article
+
+router = APIRouter()
+
+MAX_MCP_BODY_BYTES = 256 * 1024
+MAX_BATCH_SIZE = 20
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_PROTOCOLS = {
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+}
+SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+WORD_RE = re.compile(r"[\u3400-\u9fff]|[^\W_\u3400-\u9fff]+", re.UNICODE)
+
+SERVER_INSTRUCTIONS = (
+    "微信公众号文章数据与采集 MCP 服务（独立隔离工作区）。"
+    "推荐调用顺序："
+    "1) 先调用 list_accounts 或 search_articles 查看工作区内已有的公众号与文章；"
+    "2) 需要阅读单篇完整正文时调用 get_article；"
+    "3) 若用户提供了 mp.weixin.qq.com 文章链接，直接调用 fetch_article_by_url 实时抓取核验并入库；"
+    "4) 若知识库中尚无目标公众号的文章，调用 collect_account_articles 免登录检索并核验公开文章，或调用 trigger_subscription_crawl 同步已扫码绑定的订阅号列表。"
+)
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "list_accounts",
+        "description": "列出当前账号工作区内已收录或已订阅的全部微信公众号、已存正文字数/篇数统计及微信凭证/冷却状态。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_articles",
+        "description": "在当前工作区的「公开核验正文库」与「订阅抓取库」中按公众号名称、关键词（匹配标题/正文/摘要/标签）和时间范围检索文章列表。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account": {
+                    "type": "string",
+                    "description": "公众号名称（可选，支持精确或包含匹配；留空则跨全部公众号检索）。",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "检索关键词（可选，支持空格分隔多个词，同时匹配标题、正文、摘要与标签）。",
+                },
+                "has_full_text_only": {
+                    "type": "boolean",
+                    "description": "是否只返回已有完整正文的文章，默认 true。",
+                    "default": True,
+                },
+                "days": {
+                    "type": "integer",
+                    "description": "仅检索最近 N 天内发布或入库的文章（可选，1-3650）。",
+                    "minimum": 1,
+                    "maximum": 3650,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回条数（1-50，默认 20）。",
+                    "default": 20,
+                    "minimum": 1,
+                    "maximum": 50,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_article",
+        "description": "读取单篇微信公众号文章的完整正文与元数据。可通过 article_id、微信原链 url 或（account + title）定位。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "article_id": {
+                    "type": "string",
+                    "description": "search_articles 返回的 article_id。",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "微信公众号文章链接（https://mp.weixin.qq.com/s...）。",
+                },
+                "account": {
+                    "type": "string",
+                    "description": "公众号名称（配合 title 或 article_id 精确筛选）。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "文章标题（支持精确或近似匹配）。",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "返回正文最大字符数（500-120000，默认 60000）。",
+                    "default": 60000,
+                    "minimum": 500,
+                    "maximum": 120000,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fetch_article_by_url",
+        "description": "传入单篇微信公众号公开链接（https://mp.weixin.qq.com/s...），实时请求微信页面、核验发布公众号与可见正文并保存到当前工作区正文库，返回完整正文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "微信公众号公开文章原链（https://mp.weixin.qq.com/s/... 或 /s?__biz=...）。",
+                },
+                "expected_account": {
+                    "type": "string",
+                    "description": "期望的发布公众号名称（可选；留空则自动从微信原文页提取真实发布公众号）。",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "collect_account_articles",
+        "description": "输入任意微信公众号名称，免微信登录自动检索公开文章链接、逐篇核验微信原文并提取完整正文入库（耗时约 5-45 秒）。当工作区尚无某公众号数据时使用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account": {
+                    "type": "string",
+                    "description": "目标微信公众号名称（例如：叶小钗、数字生命卡兹克）。",
+                },
+                "include_full_text": {
+                    "type": "boolean",
+                    "description": "是否在返回结果中直接附带已核验文章的正文，默认 true。",
+                    "default": True,
+                },
+                "max_full_text_articles": {
+                    "type": "integer",
+                    "description": "附带完整正文的最大篇数（1-8，默认 3）。",
+                    "default": 3,
+                    "minimum": 1,
+                    "maximum": 8,
+                },
+                "allow_paid_fallback": {
+                    "type": "boolean",
+                    "description": "公开直抓受限时是否允许付费兜底（默认 false，仅在管理员配置了外部额度时生效）。",
+                    "default": False,
+                },
+            },
+            "required": ["account"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "trigger_subscription_crawl",
+        "description": "触发当前工作区已扫码绑定的微信订阅号增量抓取任务（需已在网页端完成微信公众平台扫码并添加订阅号），可等待并返回最新抓取进度与新入库文章。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "最多等待抓取执行的秒数（0-60，默认 25；传 0 则立即返回后台任务状态）。",
+                    "default": 25,
+                    "minimum": 0,
+                    "maximum": 60,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+class _ToolInputError(Exception):
+    """Raised when tool arguments fail schema/type validation (-32602)."""
+
+
+def _count_words(text: str) -> int:
+    return len(WORD_RE.findall(text or ""))
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _load_subscription_snapshot(root: Path) -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
+    n2f_raw = _read_json_dict(root / "name2fakeid.json")
+    name2fakeid = {str(k).strip(): str(v).strip() for k, v in n2f_raw.items() if str(k).strip()}
+    message_info = _read_json_dict(root / "message_info.json")
+    detail_texts = _read_json_dict(root / "message_detail_text.json")
+    return name2fakeid, message_info, detail_texts
+
+
+def _join_subscription_body(raw_body: Any) -> str:
+    if not has_body(raw_body):
+        return ""
+    return "\n\n".join(p.strip() for p in raw_body if isinstance(p, str) and p.strip())
+
+
+def _parse_epoch(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        ts = float(raw)
+        return ts if ts > 0 else None
+    iso = raw.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=public_collection.CN_TZ)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(tzinfo=public_collection.CN_TZ)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _make_preview(text: str, fallback: str, terms: list[str], max_len: int = 200) -> str:
+    source = " ".join((text or fallback or "").split())
+    if not source:
+        return ""
+    if terms:
+        lowered = source.casefold()
+        for term in terms:
+            pos = lowered.find(term)
+            if pos >= 0:
+                start = max(0, pos - 40)
+                end = min(len(source), start + max_len)
+                snippet = source[start:end]
+                if start > 0:
+                    snippet = "…" + snippet
+                if end < len(source):
+                    snippet = snippet + "…"
+                return snippet
+    return source[:max_len] + ("…" if len(source) > max_len else "")
+
+
+def _tool_result(payload: dict[str, Any], summary_text: str, *, is_error: bool = False) -> dict[str, Any]:
+    body_text = summary_text + "\n\n```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```"
+    return {
+        "content": [{"type": "text", "text": body_text}],
+        "structuredContent": payload,
+        "isError": is_error,
+    }
+
+
+def _expect_optional_str(args: dict[str, Any], key: str, max_len: int = 2000) -> str:
+    val = args.get(key)
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise _ToolInputError(f"参数 {key} 必须为字符串")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", val).strip()
+    if len(cleaned) > max_len:
+        raise _ToolInputError(f"参数 {key} 长度不能超过 {max_len}")
+    return cleaned
+
+
+def _expect_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key, default)
+    if not isinstance(val, bool):
+        raise _ToolInputError(f"参数 {key} 必须为布尔值")
+    return val
+
+
+def _expect_int(args: dict[str, Any], key: str, default: int | None, minimum: int, maximum: int) -> int | None:
+    val = args.get(key, default)
+    if val is None:
+        return None
+    if type(val) is not int:
+        raise _ToolInputError(f"参数 {key} 必须为整数")
+    if not (minimum <= val <= maximum):
+        raise _ToolInputError(f"参数 {key} 必须在 {minimum} 到 {maximum} 之间")
+    return val
+
+
+# ── Tool Implementations ─────────────────────────────────────────────────────
+
+def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
+    if args:
+        unknown = set(args.keys())
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(unknown))}")
+    service = public_collection.store()
+    service.restore()
+    name2fakeid, message_info, detail_texts = _load_subscription_snapshot(service.root)
+
+    with service.db() as db:
+        pub_counts = {
+            row["account"]: row["cnt"]
+            for row in db.execute("SELECT account, count(*) AS cnt FROM articles GROUP BY account")
+        }
+        pub_latest = {
+            row["account"]: row["last_at"] or ""
+            for row in db.execute("SELECT account, max(COALESCE(finished_at, created_at)) AS last_at FROM runs GROUP BY account")
+        }
+
+    all_names = set(pub_counts.keys()) | set(name2fakeid.keys()) | {
+        str(k).strip() for k in message_info.keys() if str(k).strip()
+    }
+    accounts_out = []
+    total_full_text = 0
+    for name in all_names:
+        entry = message_info.get(name) if isinstance(message_info.get(name), dict) else {}
+        blogs = entry.get("blogs") if isinstance(entry.get("blogs"), list) else []
+        active_blogs = [b for b in blogs if isinstance(b, dict) and not b.get("is_deleted")]
+        sub_full = sum(1 for b in active_blogs if has_body(detail_texts.get(str(b.get("id") or ""))))
+        pub_cnt = int(pub_counts.get(name, 0))
+        latest_sub = str(entry.get("latest_update_time") or "")
+        latest_pub = str(pub_latest.get(name, ""))
+        latest_activity = max(latest_sub, latest_pub)
+        total_full_text += pub_cnt + sub_full
+        accounts_out.append({
+            "account": name,
+            "subscribed": name in name2fakeid,
+            "public_verified_count": pub_cnt,
+            "subscription_article_count": len(active_blogs),
+            "subscription_full_text_count": sub_full,
+            "latest_activity": latest_activity,
+        })
+
+    accounts_out.sort(
+        key=lambda r: (
+            r["public_verified_count"] + r["subscription_full_text_count"],
+            r["subscription_article_count"],
+            r["latest_activity"],
+            r["account"],
+        ),
+        reverse=True,
+    )
+
+    creds = backend_api._public_credentials()
+    policy = backend_api._policy_view(backend_api._read_policy())
+    sched = service.read_schedule()
+    payload = {
+        "total_accounts": len(accounts_out),
+        "accounts": accounts_out,
+        "workspace_status": {
+            "owner": service.owner,
+            "wechat_credentials_configured": bool(creds.get("profiles")),
+            "wechat_active_credential": creds.get("active") or "",
+            "wechat_auth_valid": bool(backend_api._auth_state.get("valid", True)),
+            "subscription_cooldown_active": bool(policy.get("cooldown_active")),
+            "subscription_cooldown_until": policy.get("cooldown_until") or "",
+            "public_daily_schedule_enabled": bool(sched.get("enabled")),
+        },
+    }
+    summary = (
+        f"当前工作区共有 {len(accounts_out)} 个公众号记录。"
+        if accounts_out
+        else "当前工作区暂无已存公众号记录。可直接调用 collect_account_articles 按公众号名称采集，或调用 fetch_article_by_url 抓取单篇微信链接。"
+    )
+    return _tool_result(payload, summary)
+
+
+def _run_search_articles(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"account", "query", "has_full_text_only", "days", "limit"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    account_filter = _expect_optional_str(args, "account", 100)
+    query_str = _expect_optional_str(args, "query", 200)
+    has_full_text_only = _expect_bool(args, "has_full_text_only", True)
+    days = _expect_int(args, "days", None, 1, 3650)
+    limit = _expect_int(args, "limit", 20, 1, 50) or 20
+
+    acct_kw = account_filter.casefold()
+    terms = [t.casefold() for t in query_str.split() if t.strip()]
+    cutoff_epoch = (time.time() - days * 86400) if days is not None else None
+
+    service = public_collection.store()
+    service.restore()
+    _, message_info, detail_texts = _load_subscription_snapshot(service.root)
+
+    with service.db() as db:
+        pub_rows = db.execute("""
+            SELECT a.account, a.id, a.title, a.url, a.author, a.word_count, a.content, a.publisher,
+                   a.original_body_source,
+                   (SELECT s.fetched_at FROM results s JOIN runs r ON r.id=s.run_id
+                    WHERE r.account=a.account AND s.id=a.id AND s.status='verified'
+                    ORDER BY r.rowid DESC LIMIT 1) AS fetched_at,
+                   a.rowid AS sort_rowid
+            FROM articles a
+            ORDER BY a.rowid DESC
+        """).fetchall()
+
+    results: list[dict[str, Any]] = []
+    seen_pub_by_acct: dict[str, list[tuple[str, str]]] = {}
+
+    for row in pub_rows:
+        acct = str(row["account"] or "")
+        aid = str(row["id"] or "")
+        title = str(row["title"] or "")
+        seen_pub_by_acct.setdefault(acct, []).append((aid, title))
+
+        if acct_kw and acct_kw not in acct.casefold() and acct_kw not in str(row["publisher"] or "").casefold():
+            continue
+        fetched_at = str(row["fetched_at"] or "")
+        epoch = _parse_epoch(fetched_at)
+        if cutoff_epoch is not None and (epoch is None or epoch < cutoff_epoch):
+            continue
+        content = str(row["content"] or "")
+        author = str(row["author"] or "")
+        if terms:
+            haystack = "\n".join((title, acct, author, content)).casefold()
+            if not all(term in haystack for term in terms):
+                continue
+        results.append({
+            "_sort_ts": epoch or 0.0,
+            "_sort_secondary": int(row["sort_rowid"] or 0),
+            "article_id": aid,
+            "store": "public_verified",
+            "account": acct,
+            "title": title,
+            "author": author,
+            "publish_time": fetched_at,
+            "has_full_text": True,
+            "word_count": int(row["word_count"] or _count_words(content)),
+            "url": canonical_article(row["url"]) or str(row["url"] or ""),
+            "tags": [],
+            "preview": _make_preview(content, "", terms),
+        })
+
+    for acct, entry in message_info.items():
+        if not isinstance(entry, dict):
+            continue
+        acct_str = str(acct).strip()
+        if acct_kw and acct_kw not in acct_str.casefold():
+            continue
+        blogs = entry.get("blogs")
+        if not isinstance(blogs, list):
+            continue
+        existing_pub = seen_pub_by_acct.get(acct_str, [])
+        for idx, blog in enumerate(blogs):
+            if not isinstance(blog, dict) or blog.get("is_deleted"):
+                continue
+            bid = str(blog.get("id") or "").strip()
+            title = str(blog.get("title") or "").strip()
+            raw_link = str(blog.get("link") or "")
+            clean_url = canonical_article(raw_link) or public_article_url(raw_link)
+            url_aid = article_id(clean_url) if clean_url else ""
+
+            if any(
+                (url_aid and url_aid == pub_id) or titles_equivalent(title, pub_title)
+                for pub_id, pub_title in existing_pub
+            ):
+                continue
+
+            body_text = _join_subscription_body(detail_texts.get(bid))
+            has_text = bool(body_text)
+            if has_full_text_only and not has_text:
+                continue
+
+            pub_time = str(blog.get("create_time") or "")
+            epoch = _parse_epoch(pub_time)
+            if cutoff_epoch is not None and (epoch is None or epoch < cutoff_epoch):
+                continue
+
+            digest_str = str(blog.get("digest") or "")
+            summary_str = str(blog.get("summary") or "")
+            tags = [str(t) for t in (blog.get("tags") or []) if isinstance(t, str)]
+            if terms:
+                haystack = "\n".join((title, acct_str, digest_str, summary_str, " ".join(tags), body_text)).casefold()
+                if not all(term in haystack for term in terms):
+                    continue
+
+            results.append({
+                "_sort_ts": epoch or 0.0,
+                "_sort_secondary": idx,
+                "article_id": f"sub:{bid}" if bid else url_aid,
+                "store": "wechat_subscription",
+                "account": acct_str,
+                "title": title,
+                "author": "",
+                "publish_time": pub_time,
+                "has_full_text": has_text,
+                "word_count": _count_words(body_text) if has_text else 0,
+                "url": clean_url,
+                "tags": tags,
+                "preview": _make_preview(body_text, summary_str or digest_str, terms),
+            })
+
+    results.sort(key=lambda item: (item["_sort_ts"], item["_sort_secondary"]), reverse=True)
+    total_matched = len(results)
+    sliced = []
+    for item in results[:limit]:
+        clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
+        sliced.append(clean_item)
+
+    payload = {
+        "total_matched": total_matched,
+        "returned_count": len(sliced),
+        "filters": {
+            "account": account_filter,
+            "query": query_str,
+            "has_full_text_only": has_full_text_only,
+            "days": days,
+        },
+        "items": sliced,
+    }
+    if sliced:
+        summary = f"共匹配到 {total_matched} 篇文章，当前返回前 {len(sliced)} 篇。可调用 get_article 传入 article_id 读取全文。"
+    else:
+        summary = (
+            "未在当前工作区找到匹配文章。若需要采集新公众号文章，可调用 collect_account_articles（免登录公开核验）"
+            "或传入微信文章原链调用 fetch_article_by_url。"
+        )
+    return _tool_result(payload, summary)
+
+
+def _run_get_article(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"article_id", "url", "account", "title", "max_chars"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    raw_id = _expect_optional_str(args, "article_id", 200)
+    raw_url = _expect_optional_str(args, "url", 4096)
+    account_filter = _expect_optional_str(args, "account", 100)
+    title_filter = _expect_optional_str(args, "title", 500)
+    max_chars = _expect_int(args, "max_chars", 60000, 500, 120000) or 60000
+
+    if not (raw_id or raw_url or title_filter):
+        raise _ToolInputError("请至少提供 article_id、url 或 title 之一")
+
+    service = public_collection.store()
+    service.restore()
+    _, message_info, detail_texts = _load_subscription_snapshot(service.root)
+
+    clean_id = raw_id
+    prefer_sub = False
+    if raw_id.startswith("sub:"):
+        clean_id = raw_id[4:]
+        prefer_sub = True
+    elif raw_id.startswith("pub:"):
+        clean_id = raw_id[4:]
+
+    canonical_u = canonical_article(raw_url) or public_article_url(raw_url) if raw_url else ""
+    url_aid = article_id(canonical_u) if canonical_u else ""
+    acct_kw = account_filter.casefold()
+
+    def _format_found(record: dict[str, Any]) -> dict[str, Any]:
+        full_text = str(record.get("content") or "")
+        total_chars = len(full_text)
+        truncated = total_chars > max_chars
+        out = dict(record)
+        out["content"] = full_text[:max_chars]
+        out["total_chars"] = total_chars
+        out["truncated"] = truncated
+        summary = f"已读取《{out['title']}》（{out['account']}，{out['word_count']} 字）。"
+        return _tool_result(out, summary)
+
+    def _find_in_public() -> dict[str, Any] | None:
+        with service.db() as db:
+            rows = db.execute("""
+                SELECT a.account, a.id, a.title, a.url, a.author, a.word_count, a.content, a.publisher,
+                       a.original_body_source,
+                       (SELECT s.fetched_at FROM results s JOIN runs r ON r.id=s.run_id
+                        WHERE r.account=a.account AND s.id=a.id AND s.status='verified'
+                        ORDER BY r.rowid DESC LIMIT 1) AS fetched_at
+                FROM articles a
+                ORDER BY a.rowid DESC
+            """).fetchall()
+        for row in rows:
+            acct = str(row["account"] or "")
+            if acct_kw and acct_kw not in acct.casefold() and acct_kw not in str(row["publisher"] or "").casefold():
+                continue
+            if clean_id and row["id"] == clean_id:
+                return _row_to_pub_article(row)
+            if url_aid and row["id"] == url_aid:
+                return _row_to_pub_article(row)
+            if canonical_u and canonical_article(row["url"]) == canonical_u:
+                return _row_to_pub_article(row)
+        if title_filter:
+            target_clean = clean_article_title(title_filter)
+            for row in rows:
+                acct = str(row["account"] or "")
+                if acct_kw and acct_kw not in acct.casefold():
+                    continue
+                rtitle = str(row["title"] or "")
+                if (
+                    (target_clean and clean_article_title(rtitle) == target_clean)
+                    or titles_equivalent(title_filter, rtitle)
+                    or title_filter.casefold() in rtitle.casefold()
+                ):
+                    return _row_to_pub_article(row)
+        return None
+
+    def _row_to_pub_article(row: Any) -> dict[str, Any]:
+        content = str(row["content"] or "")
+        return {
+            "article_id": str(row["id"]),
+            "store": "public_verified",
+            "account": str(row["account"]),
+            "publisher": str(row["publisher"] or row["account"]),
+            "title": str(row["title"]),
+            "author": str(row["author"] or ""),
+            "publish_time": str(row["fetched_at"] or ""),
+            "word_count": int(row["word_count"] or _count_words(content)),
+            "url": canonical_article(row["url"]) or str(row["url"] or ""),
+            "body_source": str(row["original_body_source"] or "wechat_public_html"),
+            "tags": [],
+            "summary": "",
+            "content": content,
+        }
+
+    def _find_in_subscriptions() -> dict[str, Any] | None:
+        target_clean = clean_article_title(title_filter) if title_filter else ""
+        best_title_match: dict[str, Any] | None = None
+        for acct, entry in message_info.items():
+            if not isinstance(entry, dict):
+                continue
+            acct_str = str(acct).strip()
+            if acct_kw and acct_kw not in acct_str.casefold():
+                continue
+            blogs = entry.get("blogs")
+            if not isinstance(blogs, list):
+                continue
+            for blog in blogs:
+                if not isinstance(blog, dict) or blog.get("is_deleted"):
+                    continue
+                bid = str(blog.get("id") or "").strip()
+                btitle = str(blog.get("title") or "").strip()
+                clean_u = canonical_article(blog.get("link")) or public_article_url(blog.get("link"))
+                body_text = _join_subscription_body(detail_texts.get(bid))
+                rec = {
+                    "article_id": f"sub:{bid}" if bid else (article_id(clean_u) if clean_u else ""),
+                    "store": "wechat_subscription",
+                    "account": acct_str,
+                    "publisher": acct_str,
+                    "title": btitle,
+                    "author": "",
+                    "publish_time": str(blog.get("create_time") or ""),
+                    "word_count": _count_words(body_text),
+                    "url": clean_u,
+                    "body_source": "wechat_subscription" if body_text else "metadata_only",
+                    "tags": [str(t) for t in (blog.get("tags") or []) if isinstance(t, str)],
+                    "summary": str(blog.get("summary") or blog.get("digest") or ""),
+                    "content": body_text,
+                }
+                if clean_id and bid == clean_id:
+                    return rec
+                if canonical_u and clean_u == canonical_u:
+                    return rec
+                if url_aid and clean_u and article_id(clean_u) == url_aid:
+                    return rec
+                if title_filter and best_title_match is None:
+                    if (
+                        (target_clean and clean_article_title(btitle) == target_clean)
+                        or titles_equivalent(title_filter, btitle)
+                        or title_filter.casefold() in btitle.casefold()
+                    ):
+                        best_title_match = rec
+        return best_title_match
+
+    found = (_find_in_subscriptions() or _find_in_public()) if prefer_sub else (_find_in_public() or _find_in_subscriptions())
+    if found is not None:
+        return _format_found(found)
+
+    not_found_payload = {
+        "found": False,
+        "query": {"article_id": raw_id, "url": canonical_u or raw_url, "account": account_filter, "title": title_filter},
+        "suggestion": (
+            "若你有 mp.weixin.qq.com 原链，请调用 fetch_article_by_url 实时抓取入库；"
+            "若只需按公众号名称获取文章，请调用 collect_account_articles。"
+        ),
+    }
+    return _tool_result(not_found_payload, "未在当前工作区找到该文章。", is_error=True)
+
+
+def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"url", "expected_account"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    raw_url = _expect_optional_str(args, "url", 4096)
+    expected_account = _expect_optional_str(args, "expected_account", 100)
+    if not raw_url:
+        raise _ToolInputError("参数 url 不能为空")
+
+    canonical = canonical_article(raw_url)
+    if not canonical:
+        return _tool_result(
+            {"ok": False, "url": raw_url, "reason": "仅支持公开微信公众号文章原链（https://mp.weixin.qq.com/s/... 或 /s?__biz=...）"},
+            "链接格式不受支持：请提供以 https://mp.weixin.qq.com/s 开头的公众号文章链接。",
+            is_error=True,
+        )
+
+    aid = article_id(canonical)
+    service = public_collection.store()
+    service.restore()
+
+    with service.db() as db:
+        if expected_account:
+            cached = db.execute(
+                "SELECT account, id, title, url, author, word_count, content, publisher FROM articles WHERE id=? AND account=?",
+                (aid, expected_account),
+            ).fetchone()
+        else:
+            cached = db.execute(
+                "SELECT account, id, title, url, author, word_count, content, publisher FROM articles WHERE id=? ORDER BY rowid DESC LIMIT 1",
+                (aid,),
+            ).fetchone()
+
+    if cached is not None:
+        payload = {
+            "ok": True,
+            "cached": True,
+            "article_id": str(cached["id"]),
+            "account": str(cached["account"]),
+            "publisher": str(cached["publisher"] or cached["account"]),
+            "title": str(cached["title"]),
+            "author": str(cached["author"] or ""),
+            "word_count": int(cached["word_count"]),
+            "url": canonical,
+            "content": str(cached["content"]),
+        }
+        return _tool_result(payload, f"已在工作区缓存中命中《{payload['title']}》（{payload['account']}）。")
+
+    fetched = read_wechat_article(expected_account, {"url": canonical, "title": ""}, deadline=time.monotonic() + 20)
+    if fetched.get("status") != "verified" or not fetched.get("content") or not fetched.get("publisher"):
+        err_payload = {
+            "ok": False,
+            "url": canonical,
+            "status": fetched.get("status") or "failed",
+            "publisher": fetched.get("publisher") or "",
+            "reason": fetched.get("reason") or "未能核验微信公开文章正文",
+        }
+        return _tool_result(
+            err_payload,
+            f"未能直接读取该微信文章正文：{err_payload['reason']}",
+            is_error=True,
+        )
+
+    verified_account = str(fetched["publisher"]).strip()
+    now_iso = stamp()
+    run_id = uuid4().hex
+    saved_url = canonical_article(fetched.get("source_url")) or canonical
+    saved_aid = article_id(saved_url)
+
+    with service.db() as db:
+        db.execute(
+            """INSERT INTO runs(id, account, mode, status, created_at, finished_at, message, search_status, warnings, live_candidate_count, source_status, monid_budget_cents)
+               VALUES (?, ?, 'builtin', 'completed', ?, ?, 'MCP 原链核验入库', 'ok', '[]', 1, '{"MCP直传原链":"ok"}', 0)""",
+            (run_id, verified_account, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO results(run_id, id, url, title, author, word_count, status, source, evidence_url, attribution,
+                                   reason, fetched_at, found_in_current_search, body_source, publisher, direct_attempted, direct_status, direct_reason)
+               VALUES (?, ?, ?, ?, ?, ?, 'verified', 'publisher_source', ?, 'mcp_direct_url', ?, ?, 1, 'wechat_public_html', ?, 1, 'verified', ?)""",
+            (
+                run_id,
+                saved_aid,
+                saved_url,
+                fetched["title"],
+                fetched.get("author") or "",
+                int(fetched.get("word_count") or 0),
+                saved_url,
+                fetched["reason"],
+                now_iso,
+                verified_account,
+                fetched["reason"],
+            ),
+        )
+        db.execute(
+            """INSERT OR IGNORE INTO articles(account, id, title, url, author, word_count, content, publisher, original_body_source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'wechat_public_html')""",
+            (
+                verified_account,
+                saved_aid,
+                fetched["title"],
+                saved_url,
+                fetched.get("author") or "",
+                int(fetched.get("word_count") or 0),
+                fetched["content"],
+                verified_account,
+            ),
+        )
+
+    payload = {
+        "ok": True,
+        "cached": False,
+        "run_id": run_id,
+        "article_id": saved_aid,
+        "account": verified_account,
+        "publisher": verified_account,
+        "title": str(fetched["title"]),
+        "author": str(fetched.get("author") or ""),
+        "word_count": int(fetched.get("word_count") or 0),
+        "url": saved_url,
+        "content": str(fetched["content"]),
+    }
+    return _tool_result(payload, f"已抓取并核验入库：《{payload['title']}》（发布公众号：{verified_account}，{payload['word_count']} 字）。")
+
+
+def _run_collect_account_articles(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"account", "include_full_text", "max_full_text_articles", "allow_paid_fallback"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    account = _expect_optional_str(args, "account", 100)
+    if not account:
+        raise _ToolInputError("参数 account（公众号名称）不能为空")
+    include_full_text = _expect_bool(args, "include_full_text", True)
+    max_full_text = _expect_int(args, "max_full_text_articles", 3, 1, 8) or 3
+    allow_paid = _expect_bool(args, "allow_paid_fallback", False)
+
+    service = public_collection.store()
+    service.restore()
+
+    budget = 0
+    if allow_paid and monid_configured():
+        spend = service.spend_summary()
+        budget = min(2, int(spend.get("effective_max_budget_cents") or 0))
+
+    attached_existing = False
+    try:
+        started = service.start(account, budget=budget)
+        run_id = started["id"]
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            return _tool_result({"ok": False, "account": account, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+        with service.db() as db:
+            active = db.execute("SELECT id, account FROM runs WHERE status IN ('queued','running') ORDER BY rowid DESC LIMIT 1").fetchone()
+        if not active:
+            return _tool_result(
+                {"ok": False, "account": account, "reason": "当前工作区有另一项公开采集锁正在收尾，请几秒后重试。"},
+                "当前工作区采集任务正在收尾，请稍后重试。",
+                is_error=True,
+            )
+        if active["account"] != account:
+            return _tool_result(
+                {"ok": False, "account": account, "active_account": active["account"], "reason": f"当前正在采集「{active['account']}」，请等待完成后再采集「{account}」。"},
+                f"当前工作区正在执行公众号「{active['account']}」的采集任务，请稍后重试。",
+                is_error=True,
+            )
+        run_id = str(active["id"])
+        attached_existing = True
+
+    wait_deadline = time.monotonic() + 115.0
+    detail = service.get(run_id)
+    while detail.get("status") in ("queued", "running") and time.monotonic() < wait_deadline:
+        time.sleep(0.4)
+        detail = service.get(run_id)
+
+    verified_articles: list[dict[str, Any]] = []
+    other_leads: list[dict[str, Any]] = []
+    for row in detail.get("results") or []:
+        if row.get("status") == "verified":
+            entry: dict[str, Any] = {
+                "article_id": row["id"],
+                "title": row["title"],
+                "author": row.get("author") or "",
+                "publisher": row.get("publisher") or account,
+                "word_count": row.get("word_count") or 0,
+                "url": row["url"],
+                "body_source": row.get("body_source") or "",
+                "found_in_current_search": row.get("found_in_current_search"),
+            }
+            if include_full_text and len(verified_articles) < max_full_text:
+                try:
+                    full = service.body(run_id, row["id"])
+                    entry["content"] = full.get("content") or ""
+                except HTTPException:
+                    pass
+            verified_articles.append(entry)
+        else:
+            other_leads.append({
+                "article_id": row["id"],
+                "title": row.get("title") or "",
+                "url": row.get("url") or "",
+                "status": row.get("status") or "",
+                "reason": row.get("reason") or "",
+            })
+
+    still_running = detail.get("status") in ("queued", "running")
+    payload = {
+        "ok": True,
+        "run_id": run_id,
+        "attached_existing_run": attached_existing,
+        "account": account,
+        "status": detail.get("status"),
+        "still_running": still_running,
+        "message": detail.get("message"),
+        "discovered_count": detail.get("discovered_count", 0),
+        "verified_count": len(verified_articles),
+        "verified_articles": verified_articles,
+        "unverified_leads": other_leads,
+    }
+    if verified_articles:
+        summary = f"公众号「{account}」公开采集完成（状态：{detail.get('status')}），已核验 {len(verified_articles)} 篇正文。"
+    elif still_running:
+        summary = f"公众号「{account}」采集仍在后台继续核验中（run_id={run_id}），稍后可调用 search_articles 查看入库结果。"
+    else:
+        summary = f"公众号「{account}」公开检索结束：{detail.get('message') or '暂未发现可直接核验的公开微信原链'}。"
+    return _tool_result(payload, summary)
+
+
+def _run_trigger_subscription_crawl(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"wait_seconds"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    wait_seconds = _expect_int(args, "wait_seconds", 25, 0, 60)
+    if wait_seconds is None:
+        wait_seconds = 25
+
+    service = public_collection.store()
+    name2fakeid, _, _ = _load_subscription_snapshot(service.root)
+    if not name2fakeid:
+        return _tool_result(
+            {
+                "ok": False,
+                "reason": "当前工作区尚未添加任何微信订阅公众号。",
+                "suggestion": "如需免扫码直接获取文章，请改用 collect_account_articles 或 fetch_article_by_url；如需订阅定期同步，请先在网页端扫码登录并添加公众号。",
+            },
+            "当前工作区尚未配置订阅公众号，建议使用 collect_account_articles 免登录采集。",
+            is_error=True,
+        )
+
+    attached_running = False
+    task_id = ""
+    if backend_api._crawl_state.get("running"):
+        attached_running = True
+    else:
+        try:
+            started = backend_api.start_crawl()
+            task_id = str(started.get("task_id") or "")
+        except HTTPException as exc:
+            if exc.status_code == 409 and backend_api._crawl_state.get("running"):
+                attached_running = True
+            else:
+                return _tool_result(
+                    {"ok": False, "status_code": exc.status_code, "reason": str(exc.detail)},
+                    f"无法启动订阅抓取：{exc.detail}",
+                    is_error=True,
+                )
+
+    deadline = time.monotonic() + float(wait_seconds)
+    while backend_api._crawl_state.get("running") and time.monotonic() < deadline:
+        time.sleep(0.5)
+
+    status_model = backend_api.get_crawl_status(task_id or None)
+    status_dict = status_model.model_dump() if hasattr(status_model, "model_dump") else dict(status_model)
+    payload = {
+        "ok": True,
+        "attached_existing_crawl": attached_running,
+        "crawl_status": status_dict,
+    }
+    if status_dict.get("running"):
+        summary = (
+            f"订阅增量抓取正在后台运行（已完成 {status_dict.get('done')}/{status_dict.get('total')} 个公众号，"
+            f"当前新增 {status_dict.get('new_articles')} 篇）。由于防封限频间隔保护，剩余账号将继续在后台完成，稍后可调用 search_articles 查看新文章。"
+        )
+    else:
+        summary = (
+            f"订阅增量抓取已结束：共处理 {status_dict.get('done')}/{status_dict.get('total')} 个公众号，"
+            f"新增 {status_dict.get('new_articles')} 篇文章。"
+        )
+    return _tool_result(payload, summary)
+
+
+TOOL_HANDLERS = {
+    "list_accounts": _run_list_accounts,
+    "search_articles": _run_search_articles,
+    "get_article": _run_get_article,
+    "fetch_article_by_url": _run_fetch_article_by_url,
+    "collect_account_articles": _run_collect_account_articles,
+    "trigger_subscription_crawl": _run_trigger_subscription_crawl,
+}
+
+
+# ── JSON-RPC 2.0 & MCP Streamable HTTP Transport ─────────────────────────────
+
+def _jsonrpc_error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _jsonrpc_ok(msg_id: Any, result: Any) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "result": result,
+    }
+
+
+async def _dispatch_message(msg: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Process one JSON-RPC 2.0 message. Returns (response_dict_or_None, new_session_id_or_None)."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        msg_id = msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), (str, int)) else None
+        return _jsonrpc_error(msg_id, -32600, "Invalid JSON-RPC 2.0 request"), None
+
+    has_id = "id" in msg
+    msg_id = msg.get("id")
+    if has_id and msg_id is not None and not isinstance(msg_id, (str, int)):
+        return _jsonrpc_error(None, -32600, "Invalid JSON-RPC id"), None
+
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        if not has_id:
+            return None, None
+        return _jsonrpc_error(msg_id, -32600, "Missing JSON-RPC method"), None
+
+    # JSON-RPC notifications (no "id" member) must not produce a JSON-RPC response object.
+    if not has_id:
+        return None, None
+
+    params = msg.get("params")
+    if params is not None and not isinstance(params, dict):
+        return _jsonrpc_error(msg_id, -32602, "JSON-RPC params must be an object"), None
+    params = params or {}
+
+    if method == "initialize":
+        requested_version = str(params.get("protocolVersion") or "").strip()
+        negotiated = requested_version if requested_version in SUPPORTED_PROTOCOLS else DEFAULT_PROTOCOL_VERSION
+        new_session = secrets.token_urlsafe(24)
+        return _jsonrpc_ok(
+            msg_id,
+            {
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "wxcollect-mcp",
+                    "version": "1.0.0",
+                },
+                "instructions": SERVER_INSTRUCTIONS,
+            },
+        ), new_session
+
+    if method == "ping":
+        return _jsonrpc_ok(msg_id, {}), None
+
+    if method == "tools/list":
+        return _jsonrpc_ok(msg_id, {"tools": TOOL_DEFINITIONS}), None
+
+    if method == "resources/list":
+        return _jsonrpc_ok(msg_id, {"resources": []}), None
+
+    if method == "resources/templates/list":
+        return _jsonrpc_ok(msg_id, {"resourceTemplates": []}), None
+
+    if method == "prompts/list":
+        return _jsonrpc_ok(msg_id, {"prompts": []}), None
+
+    if method == "tools/call":
+        tool_name = params.get("name")
+        tool_args = params.get("arguments")
+        if not isinstance(tool_name, str) or tool_name not in TOOL_HANDLERS:
+            return _jsonrpc_error(msg_id, -32602, f"Unknown MCP tool: {tool_name}"), None
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            return _jsonrpc_error(msg_id, -32602, "Tool arguments must be an object"), None
+        handler = TOOL_HANDLERS[tool_name]
+        try:
+            result = await asyncio.to_thread(handler, tool_args)
+        except _ToolInputError as exc:
+            return _jsonrpc_error(msg_id, -32602, str(exc)), None
+        except Exception:
+            result = _tool_result(
+                {"ok": False, "reason": "工具执行遇到内部异常，请稍后重试。"},
+                "工具执行遇到内部异常，请稍后重试。",
+                is_error=True,
+            )
+        return _jsonrpc_ok(msg_id, result), None
+
+    return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}"), None
+
+
+@router.post("/mcp", include_in_schema=False)
+@router.post("/mcp/", include_in_schema=False)
+async def handle_mcp_post(request: Request) -> Response:
+    raw = await request.body()
+    if len(raw) > MAX_MCP_BODY_BYTES:
+        return JSONResponse(
+            _jsonrpc_error(None, -32600, "MCP request payload exceeds size limit"),
+            status_code=413,
+        )
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return JSONResponse(_jsonrpc_error(None, -32700, "Parse error: invalid JSON"))
+
+    client_session = (request.headers.get("mcp-session-id") or "").strip()
+    active_session = client_session if SAFE_SESSION_RE.fullmatch(client_session) else ""
+
+    if isinstance(payload, list):
+        if not payload or len(payload) > MAX_BATCH_SIZE:
+            return JSONResponse(_jsonrpc_error(None, -32600, "Invalid JSON-RPC batch size"))
+        responses: list[dict[str, Any]] = []
+        for item in payload:
+            resp_obj, issued = await _dispatch_message(item)
+            if issued and not active_session:
+                active_session = issued
+            if resp_obj is not None:
+                responses.append(resp_obj)
+        headers = {"Cache-Control": "no-store"}
+        if active_session:
+            headers["Mcp-Session-Id"] = active_session
+        if not responses:
+            return Response(status_code=202, headers=headers)
+        return JSONResponse(responses, headers=headers)
+
+    resp_obj, issued = await _dispatch_message(payload)
+    if issued and not active_session:
+        active_session = issued
+    headers = {"Cache-Control": "no-store"}
+    if active_session:
+        headers["Mcp-Session-Id"] = active_session
+    if resp_obj is None:
+        return Response(status_code=202, headers=headers)
+    return JSONResponse(resp_obj, headers=headers)
+
+
+@router.get("/mcp", include_in_schema=False)
+@router.get("/mcp/", include_in_schema=False)
+async def handle_mcp_get() -> Response:
+    # Per MCP Streamable HTTP spec: return 405 when server does not expose a standalone SSE GET stream.
+    # This prevents MCP clients from holding long-lived idle connections that keep member workers in RAM.
+    return Response(status_code=405, headers={"Allow": "POST, DELETE, OPTIONS", "Cache-Control": "no-store"})
+
+
+@router.delete("/mcp", include_in_schema=False)
+@router.delete("/mcp/", include_in_schema=False)
+async def handle_mcp_delete() -> Response:
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.options("/mcp", include_in_schema=False)
+@router.options("/mcp/", include_in_schema=False)
+async def handle_mcp_options() -> Response:
+    return Response(status_code=204, headers={"Allow": "POST, GET, DELETE, OPTIONS", "Cache-Control": "no-store"})

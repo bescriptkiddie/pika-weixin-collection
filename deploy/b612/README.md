@@ -20,6 +20,27 @@
 - **单轮 + 每日 + 每月三级额度上限**：除单轮 `0–0.05` 美元上限外，内置每日（默认 `$0.20`）与每月（默认 `$2.00`）累计额度硬上限，前端实时展示今日/本月已用金额与剩余可用上限。
 - **每日免费自动巡检**：支持在公开链接采集页开启每日错峰自动巡检（附带随机抖动间隔，固定 `0` 美元仅走免费公开检索与直抓）。
 
+## WorkBuddy / 远程 MCP 接入
+
+登录采集站后打开左侧导航 **「WorkBuddy / MCP」**（`https://wxcollect.ocworld.online/#/mcp`）：
+
+1. 点击「生成专属密钥」获取 `wxc_...` 密钥（数据库仅保存 SHA-256 摘要，单账号最多 5 个，随时可一键撤销）。
+2. 点击「一键复制 WorkBuddy 配置」，粘贴到 `~/.workbuddy/mcp.json`（协议 `streamable-http`，地址 `https://wxcollect.ocworld.online/mcp`）：
+   ```json
+   {
+     "mcpServers": {
+       "wxcollect": {
+         "type": "streamable-http",
+         "url": "https://wxcollect.ocworld.online/mcp",
+         "headers": {
+           "Authorization": "Bearer wxc_你的专属密钥"
+         }
+       }
+     }
+   }
+   ```
+3. Nginx 通过 `/internal/authorize-mcp` 校验密钥并按账号路由至该用户独立隔离的采集工作进程（空闲休眠后自动按需唤醒），内置 `list_accounts`、`search_articles`、`get_article`、`fetch_article_by_url`、`collect_account_articles`、`trigger_subscription_crawl` 共 6 项数据查询与采集工具。
+
 ## 自动热备与恢复演练
 
 - `wxcollect-backup.timer` 每日凌晨自动将身份库、各账号审计库、公开正文库及非敏感订阅/文章索引在线热备至 `/var/backups/wxcollect`（权限 `0700`，自动排除微信实时 Cookie 凭据，默认保留最近 14 份快照）。

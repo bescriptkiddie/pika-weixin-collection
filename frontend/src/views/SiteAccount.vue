@@ -112,6 +112,7 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
       <div class="site-row">
         <div><strong>{{ viewer?.username }}</strong><div class="site-meta">{{ viewer?.role === 'admin' ? '管理员' : '成员' }}</div></div>
         <div class="site-actions">
+          <router-link to="/mcp"><button type="button">配置 WorkBuddy / MCP</button></router-link>
           <button type="button" @click="changing = !changing">{{ changing ? '收起' : '修改密码' }}</button>
           <button type="button" :disabled="busy" @click="logout">退出登录</button>
         </div>

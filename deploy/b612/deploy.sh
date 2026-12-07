@@ -28,6 +28,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT_DIR" -czf - \
 
 scp -q \
     "$ROOT_DIR/deploy/b612/audit.py" \
+    "$ROOT_DIR/deploy/b612/mcp_server.py" \
     "$ROOT_DIR/deploy/b612/monid_reader.py" \
     "$ROOT_DIR/deploy/b612/public_collection.py" \
     "$ROOT_DIR/deploy/b612/public_discovery.py" \
@@ -88,7 +89,7 @@ fi
 mv /opt/wxcollect/backend/src.new /opt/wxcollect/backend/src
 rm -rf /opt/wxcollect/backend/src.old
 
-for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py youmind_client.py; do
+for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py mcp_server.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py youmind_client.py; do
     install -m 0644 "$STAGE/backend/$f" "/opt/wxcollect/backend/$f"
 done
 ln -sfn /var/lib/wxcollect/data /opt/wxcollect/backend/data

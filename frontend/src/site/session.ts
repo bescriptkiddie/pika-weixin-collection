@@ -5,7 +5,7 @@ export interface SiteUser { username: string; role: 'member' | 'admin'; enabled:
 export const viewer = shallowRef<SiteUser | null>(null)
 export const isMember = computed(() => isHosted && viewer.value?.role === 'member')
 export function memberPage(path: string) {
-  return ['/public-collection', '/feed', '/config', '/monitor', '/profile', '/stats', '/logs'].includes(path)
+  return ['/public-collection', '/mcp', '/feed', '/config', '/monitor', '/profile', '/stats', '/logs'].includes(path)
 }
 export const sessionProblem = shallowRef('')
 const nativeFetch = window.fetch.bind(window)

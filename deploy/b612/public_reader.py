@@ -127,8 +127,8 @@ def parse_wechat_page(account, candidate, data, source_url):
         if author in {"原创","转载","编辑","作者"}:
             author = ""
     out.update(publisher=publisher[:160],author=author[:160])
-    if not publisher or normalized(publisher) != normalized(account):
-        out["reason"] = "微信页面未明确标注所选公众号为发布账号" if not publisher else "微信页面标注的发布公众号与所选账号不一致"
+    if not publisher or (account and normalized(publisher) != normalized(account)):
+        out["reason"] = "微信页面未明确标注发布公众号" if not publisher else "微信页面标注的发布公众号与所选账号不一致"
         return out
     text = page_text(body)
     words = WORD.findall(text)

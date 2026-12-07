@@ -111,7 +111,7 @@ async function submit() {
       </div>
 
       <h1>{{ mode === 'register' ? '注册公众号采集台' : '登录公众号采集台' }}</h1>
-      <p v-if="mode === 'register'" class="site-meta">注册后拥有独立隔离的公众号监听列表、扫码登录与公开正文归档库。</p>
+      <p v-if="mode === 'register'" class="site-meta">注册后拥有独立隔离的公众号监听列表、公开正文归档库，并可一键生成专属 MCP 密钥接入 WorkBuddy。</p>
       <p v-if="route.query.changed && mode === 'login'" class="site-meta" role="status">密码已更新，请用新密码登录。</p>
       <p v-if="notice" class="site-meta" role="status">{{ notice }}</p>
 
