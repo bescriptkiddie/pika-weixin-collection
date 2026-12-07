@@ -32,7 +32,13 @@ SESSION_TTL = 7 * 86400
 LOGIN_WINDOW = 900
 LOGIN_IP_LIMIT = 40
 LOGIN_ACCOUNT_LIMIT = 12
+REGISTER_WINDOW = 3600
+REGISTER_IP_LIMIT = 3
+REGISTER_GLOBAL_LIMIT = 15
+DEFAULT_MAX_MEMBERS = int(os.environ.get("WX_MAX_MEMBERS", "60"))
 NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+REGISTER_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{2,31}$"
+RESERVED_NAMES = {"pika", "admin", "root", "system", "all", "wxcollect", "wxidentity"}
 
 
 class Payload(BaseModel):
@@ -56,6 +62,18 @@ class EditUser(Payload):
 class ChangePassword(Payload):
     current_password: SecretStr = Field(min_length=1, max_length=256)
     new_password: SecretStr = Field(min_length=8, max_length=256)
+
+
+class RegisterUser(Payload):
+    username: str = Field(pattern=REGISTER_NAME_PATTERN)
+    password: SecretStr = Field(min_length=8, max_length=256)
+    invite_code: SecretStr | None = Field(default=None, max_length=64)
+
+
+class RegistrationSettings(Payload):
+    registration_open: bool | None = None
+    invite_code: SecretStr | None = Field(default=None, max_length=64)
+    max_members: int | None = Field(default=None, ge=1, le=500)
 
 
 @contextmanager
@@ -94,7 +112,17 @@ def initialize():
                 key TEXT PRIMARY KEY, started INTEGER NOT NULL, attempts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS limit_start ON limits(started);
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
         """)
+        with database(write=True) as wconn:
+            for k, v in (
+                ("registration_open", "1"),
+                ("invite_code", ""),
+                ("max_members", str(max(1, DEFAULT_MAX_MEMBERS))),
+            ):
+                wconn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
 
 
 def hash_password(password, salt=None):
@@ -133,7 +161,26 @@ async def guard_origin(request: Request, call_next):
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     # FastAPI's default validation response may echo the invalid password.
-    return JSONResponse({"detail": "请检查输入。用户名限 1–32 位小写字母、数字、下划线和短横线，首位为字母或数字。新密码需 8–256 位。"}, 422)
+    return JSONResponse({"detail": "请检查输入。用户名限小写字母、数字、下划线和短横线（注册需 3–32 位，首位为字母或数字）；密码需 8–256 位。"}, 422)
+
+
+def get_setting(conn, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def charge_window_limit(conn, key: str, limit: int, window: int, message: str) -> int:
+    now = int(time.time())
+    conn.execute("DELETE FROM limits WHERE key=? AND started<=?", (key, now - window))
+    row = conn.execute("SELECT attempts, started FROM limits WHERE key=?", (key,)).fetchone()
+    if row and row["attempts"] >= limit:
+        remaining = max(1, row["started"] + window - now)
+        raise HTTPException(429, message, headers={"Retry-After": str(remaining)})
+    conn.execute("""
+        INSERT INTO limits(key, started, attempts) VALUES (?, ?, 1)
+        ON CONFLICT(key) DO UPDATE SET attempts=attempts+1
+    """, (key, now))
+    return row["started"] if row else now
 
 
 def public_user(row):
@@ -271,6 +318,92 @@ def logout(request: Request):
 def me(request: Request):
     with database() as conn:
         return public_user(current_user(conn, request))
+
+
+@app.get("/api/site/auth-config")
+def auth_config():
+    with database() as conn:
+        open_flag = get_setting(conn, "registration_open", "1") == "1"
+        invite = get_setting(conn, "invite_code", "")
+        return {"registration_open": open_flag, "requires_invite_code": bool(invite)}
+
+
+@app.post("/api/site/register", status_code=201)
+def register(data: RegisterUser, request: Request, response: Response):
+    ip = client_ip(request)
+    with database(write=True) as conn:
+        if get_setting(conn, "registration_open", "1") != "1":
+            raise HTTPException(403, "当前暂未开放自助注册，请联系管理员开通。")
+        charge_window_limit(conn, "reg-attempt/" + ip, LOGIN_ACCOUNT_LIMIT, LOGIN_WINDOW, "尝试过多，请稍后再试。")
+        expected_invite = get_setting(conn, "invite_code", "")
+        if expected_invite:
+            provided = (data.invite_code.get_secret_value() if data.invite_code is not None else "").strip()
+            if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected_invite.encode("utf-8")):
+                raise HTTPException(403, "邀请码无效，请核对后重试。")
+        if data.username in RESERVED_NAMES or conn.execute("SELECT 1 FROM users WHERE username=?", (data.username,)).fetchone():
+            raise HTTPException(409, "该用户名已被占用，请换一个。")
+        max_members = int(get_setting(conn, "max_members", str(DEFAULT_MAX_MEMBERS)) or DEFAULT_MAX_MEMBERS)
+        member_count = conn.execute("SELECT COUNT(*) FROM users WHERE role='member'").fetchone()[0]
+        if member_count >= max_members:
+            raise HTTPException(403, "当前体验账号名额已满，请联系管理员。")
+        charge_window_limit(conn, "reg-ip/" + ip, REGISTER_IP_LIMIT, REGISTER_WINDOW, "同一网络注册过于频繁，请稍后再试。")
+        charge_window_limit(conn, "reg-global", REGISTER_GLOBAL_LIMIT, REGISTER_WINDOW, "当前注册人数较多，请稍后再试。")
+        encoded = hash_password(data.password.get_secret_value())
+        conn.execute("INSERT INTO users VALUES(?, 'member', 1, ?)", (data.username, encoded))
+    notify_provisioner()
+    ready = not WORKER_SOCKET_DIR or wait_for_worker(data.username)
+    authenticated = False
+    if ready:
+        now = int(time.time())
+        with database(write=True) as conn:
+            row = conn.execute("SELECT * FROM users WHERE username=? AND pw=? AND enabled=1",
+                               (data.username, encoded)).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+                token = secrets.token_urlsafe(32)
+                previous = request.cookies.get(COOKIE, "")
+                if re.fullmatch(r"[A-Za-z0-9_-]{43}", previous):
+                    conn.execute("DELETE FROM sessions WHERE digest=?", (digest(previous),))
+                conn.execute("INSERT INTO sessions VALUES(?,?,?)", (digest(token), data.username, now + SESSION_TTL))
+                response.set_cookie(COOKIE, token, max_age=SESSION_TTL, path="/", secure=True, httponly=True, samesite="lax")
+                authenticated = True
+    return {"username": data.username, "role": "member", "enabled": True, "authenticated": authenticated}
+
+
+@app.get("/api/site/registration")
+def get_registration_settings(request: Request):
+    with database() as conn:
+        current_user(conn, request, admin=True)
+        member_count = conn.execute("SELECT COUNT(*) FROM users WHERE role='member'").fetchone()[0]
+        return {
+            "registration_open": get_setting(conn, "registration_open", "1") == "1",
+            "requires_invite_code": bool(get_setting(conn, "invite_code", "")),
+            "max_members": int(get_setting(conn, "max_members", str(DEFAULT_MAX_MEMBERS)) or DEFAULT_MAX_MEMBERS),
+            "member_count": member_count,
+        }
+
+
+@app.patch("/api/site/registration")
+def update_registration_settings(data: RegistrationSettings, request: Request):
+    if data.registration_open is None and data.invite_code is None and data.max_members is None:
+        raise HTTPException(422, "请选择要更改的注册设置。")
+    with database(write=True) as conn:
+        current_user(conn, request, admin=True)
+        if data.registration_open is not None:
+            conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('registration_open', ?)",
+                         ("1" if data.registration_open else "0",))
+        if data.invite_code is not None:
+            code = data.invite_code.get_secret_value().strip()
+            conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('invite_code', ?)", (code,))
+        if data.max_members is not None:
+            conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('max_members', ?)", (str(data.max_members),))
+        member_count = conn.execute("SELECT COUNT(*) FROM users WHERE role='member'").fetchone()[0]
+        return {
+            "registration_open": get_setting(conn, "registration_open", "1") == "1",
+            "requires_invite_code": bool(get_setting(conn, "invite_code", "")),
+            "max_members": int(get_setting(conn, "max_members", str(DEFAULT_MAX_MEMBERS)) or DEFAULT_MAX_MEMBERS),
+            "member_count": member_count,
+        }
 
 
 @app.get("/internal/authorize")

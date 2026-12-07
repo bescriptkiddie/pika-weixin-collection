@@ -157,6 +157,54 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         self.assertGreater(int(response.headers["Retry-After"]), 0)
 
+    def test_self_registration_invite_code_and_ip_rate_limit(self):
+        admin = self.token("pika", "old-password")
+        cfg = self.call("GET", "/api/site/auth-config").json()
+        self.assertEqual(cfg, {"registration_open": True, "requires_invite_code": False})
+
+        # Pre-bind socket for user 'ext_user1' so auto-login on registration succeeds immediately.
+        sock1 = socket.socket(socket.AF_UNIX)
+        sock1.bind(str(self.sockets / "ext_user1.sock"))
+        self.addCleanup(sock1.close)
+
+        # Reserved or too-short usernames rejected
+        self.assertEqual(self.call("POST", "/api/site/register", {"username": "ab", "password": "valid-password"}).status_code, 422)
+        self.assertEqual(self.call("POST", "/api/site/register", {"username": "admin", "password": "valid-password"}).status_code, 409)
+
+        reg1 = self.call("POST", "/api/site/register", {"username": "ext_user1", "password": "valid-password-1"})
+        self.assertEqual(reg1.status_code, 201, reg1.text)
+        self.assertTrue(reg1.json()["authenticated"])
+        self.assertIn(COOKIE, reg1.cookies)
+        me1 = self.call("GET", "/api/site/me", token=reg1.cookies[COOKIE])
+        self.assertEqual((me1.status_code, me1.json()["username"], me1.json()["role"]), (200, "ext_user1", "member"))
+
+        # Admin enables invite code -> public auth-config reflects requires_invite_code without exposing code
+        patched = self.call("PATCH", "/api/site/registration", {"invite_code": "B612-VIP"}, admin)
+        self.assertEqual(patched.status_code, 200)
+        self.assertTrue(patched.json()["requires_invite_code"])
+        self.assertNotIn("B612-VIP", patched.text)
+        self.assertEqual(self.call("GET", "/api/site/auth-config").json()["requires_invite_code"], True)
+
+        self.assertEqual(self.call("POST", "/api/site/register", {"username": "ext_user2", "password": "valid-password-2"}).status_code, 403)
+        self.assertEqual(self.call("POST", "/api/site/register", {"username": "ext_user2", "password": "valid-password-2", "invite_code": "WRONG"}).status_code, 403)
+
+        for name in ("ext_user2", "ext_user3"):
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(str(self.sockets / f"{name}.sock"))
+            self.addCleanup(s.close)
+            ok = self.call("POST", "/api/site/register", {"username": name, "password": "valid-password-2", "invite_code": "B612-VIP"})
+            self.assertEqual(ok.status_code, 201, ok.text)
+
+        # 4th registration from the same IP within 1h hits 429 anti-abuse limit!
+        r4 = self.call("POST", "/api/site/register", {"username": "ext_user4", "password": "valid-password-4", "invite_code": "B612-VIP"})
+        self.assertEqual(r4.status_code, 429)
+
+        # Admin can pause self-registration completely
+        self.call("PATCH", "/api/site/registration", {"registration_open": False, "invite_code": ""}, admin)
+        self.assertEqual(self.call("GET", "/api/site/auth-config").json(), {"registration_open": False, "requires_invite_code": False})
+        self.assertEqual(self.call("POST", "/api/site/register", {"username": "ext_user5", "password": "valid-password-5"}).status_code, 403)
+        self.call("PATCH", "/api/site/registration", {"registration_open": True}, admin)
+
 
 if __name__ == "__main__":
     unittest.main()
