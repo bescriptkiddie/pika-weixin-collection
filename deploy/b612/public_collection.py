@@ -42,8 +42,10 @@ MEDIA_SUFFIX = re.compile(
 router = APIRouter(prefix="/api/public-collection")
 RUN_COLS = """r.id,r.account,r.mode,r.status,r.created_at,r.finished_at,r.message,r.search_status,r.warnings,r.live_candidate_count,r.source_status,
     r.parent_run,r.monid_budget_cents,
-    (SELECT COALESCE(SUM(s.monid_cost_micro_usd),0)/10000.0 FROM results s WHERE s.run_id=r.id) AS monid_cost_cents,
-    (SELECT count(*) FROM results s WHERE s.run_id=r.id AND s.monid_cost_micro_usd IS NULL) AS monid_pending_count,
+    ((SELECT COALESCE(SUM(s.monid_cost_micro_usd),0) FROM results s WHERE s.run_id=r.id)
+     + (SELECT COALESCE(SUM(c.cost_micro_usd),0) FROM api_calls c WHERE c.run_id=r.id))/10000.0 AS monid_cost_cents,
+    ((SELECT count(*) FROM results s WHERE s.run_id=r.id AND s.monid_cost_micro_usd IS NULL)
+     + (SELECT count(*) FROM api_calls c WHERE c.run_id=r.id AND c.reserved_cents>0 AND c.cost_micro_usd IS NULL)) AS monid_pending_count,
     (SELECT count(*) FROM results s WHERE s.run_id=r.id AND s.body_source='monid_wechat' AND s.status='verified') AS monid_verified_count,
     (SELECT count(*) FROM results s WHERE s.run_id=r.id AND status='verified' AND body_source='wechat_public_html') AS direct_verified_count,
     (SELECT count(*) FROM results s WHERE s.run_id=r.id AND direct_attempted=1) AS direct_attempted_count,
@@ -162,6 +164,53 @@ class Collection:
                         account TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, author TEXT NOT NULL,
                         word_count INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY(account,id)
                     );
+                    CREATE TABLE IF NOT EXISTS api_calls(
+                        id TEXT PRIMARY KEY,
+                        run_id TEXT,
+                        kind TEXT NOT NULL,
+                        endpoint TEXT NOT NULL,
+                        reserved_cents INTEGER NOT NULL DEFAULT 1,
+                        cost_micro_usd INTEGER,
+                        remote_run_id TEXT,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS api_calls_run ON api_calls(run_id);
+                    CREATE TABLE IF NOT EXISTS wechat_profiles(
+                        kind TEXT NOT NULL,
+                        query_norm TEXT NOT NULL,
+                        nickname TEXT NOT NULL,
+                        username TEXT NOT NULL,
+                        alias TEXT NOT NULL DEFAULT '',
+                        signature TEXT NOT NULL DEFAULT '',
+                        avatar_url TEXT NOT NULL DEFAULT '',
+                        extra_json TEXT NOT NULL DEFAULT '{}',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(kind, query_norm)
+                    );
+                    CREATE TABLE IF NOT EXISTS channel_videos(
+                        video_id TEXT PRIMARY KEY,
+                        object_id TEXT NOT NULL DEFAULT '',
+                        object_nonce_id TEXT NOT NULL DEFAULT '',
+                        export_id TEXT NOT NULL DEFAULT '',
+                        share_url TEXT NOT NULL DEFAULT '',
+                        finder_username TEXT NOT NULL DEFAULT '',
+                        nickname TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        description TEXT NOT NULL DEFAULT '',
+                        publish_time TEXT NOT NULL DEFAULT '',
+                        duration_text TEXT NOT NULL DEFAULT '',
+                        like_count INTEGER NOT NULL DEFAULT 0,
+                        fav_count INTEGER NOT NULL DEFAULT 0,
+                        forward_count INTEGER NOT NULL DEFAULT 0,
+                        comment_count INTEGER NOT NULL DEFAULT 0,
+                        cover_url TEXT NOT NULL DEFAULT '',
+                        media_url TEXT NOT NULL DEFAULT '',
+                        decode_key TEXT NOT NULL DEFAULT '',
+                        source_mode TEXT NOT NULL DEFAULT '',
+                        fetched_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS channel_videos_nick ON channel_videos(nickname);
                 """)
                 db.execute("BEGIN IMMEDIATE")
                 existing = db.execute("SELECT username FROM owner").fetchone()
@@ -389,22 +438,37 @@ class Collection:
         day_epoch, month_epoch = period_epoch_bounds()
         sql = """
             SELECT
-                COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 10000) ELSE 0 END), 0) AS day_reserved_micro,
-                COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 0) ELSE 0 END), 0) AS day_confirmed_micro,
-                COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 10000) ELSE 0 END), 0) AS month_reserved_micro,
-                COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 0) ELSE 0 END), 0) AS month_confirmed_micro
-            FROM results s JOIN runs r ON r.id=s.run_id
-            WHERE s.monid_reserved_cents > 0
+                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(s.monid_cost_micro_usd, 10000) ELSE 0 END), 0)
+                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
+                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(c.cost_micro_usd, c.reserved_cents * 10000) ELSE 0 END), 0)
+                   FROM api_calls c WHERE c.reserved_cents > 0) AS day_reserved_micro,
+                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(s.monid_cost_micro_usd, 0) ELSE 0 END), 0)
+                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
+                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(c.cost_micro_usd, 0) ELSE 0 END), 0)
+                   FROM api_calls c WHERE c.reserved_cents > 0) AS day_confirmed_micro,
+                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(s.monid_cost_micro_usd, 10000) ELSE 0 END), 0)
+                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
+                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(c.cost_micro_usd, c.reserved_cents * 10000) ELSE 0 END), 0)
+                   FROM api_calls c WHERE c.reserved_cents > 0) AS month_reserved_micro,
+                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(s.monid_cost_micro_usd, 0) ELSE 0 END), 0)
+                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
+                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
+                    THEN COALESCE(c.cost_micro_usd, 0) ELSE 0 END), 0)
+                   FROM api_calls c WHERE c.reserved_cents > 0) AS month_confirmed_micro
         """
+        params = (day_epoch, day_epoch, day_epoch, day_epoch, month_epoch, month_epoch, month_epoch, month_epoch)
         if db is not None:
-            row = db.execute(sql, (day_epoch, day_epoch, month_epoch, month_epoch)).fetchone()
+            row = db.execute(sql, params).fetchone()
         else:
             with self.db() as conn:
-                row = conn.execute(sql, (day_epoch, day_epoch, month_epoch, month_epoch)).fetchone()
+                row = conn.execute(sql, params).fetchone()
         day_limit = max(0, int(DAILY_MONID_CENTS))
         month_limit = max(0, int(MONTHLY_MONID_CENTS))
         day_eff = row["day_reserved_micro"]
@@ -488,6 +552,41 @@ class Collection:
             fetched_at=?,body_source=? WHERE run_id=? AND id=?""", (result["title"],result["author"],result["word_count"],
             result["publisher"],result["reason"],stamp(),source,run,aid))
 
+    def reserve_api_call(self, kind: str, endpoint: str, *, run_id: str | None = None, cents: int = 1) -> str | None:
+        self.setup()
+        call_id = uuid4().hex
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if run_id is not None:
+                budget = db.execute("SELECT monid_budget_cents FROM runs WHERE id=?", (run_id,)).fetchone()
+                res_used = db.execute("SELECT COALESCE(SUM(monid_reserved_cents),0) FROM results WHERE run_id=?", (run_id,)).fetchone()[0]
+                call_used = db.execute("SELECT COALESCE(SUM(reserved_cents),0) FROM api_calls WHERE run_id=?", (run_id,)).fetchone()[0]
+                if not budget or (res_used + call_used + cents) > (budget[0] or 0):
+                    return None
+            spend = self.spend_summary(db)
+            if (
+                spend["daily_effective_micro_usd"] + cents * 10000 > spend["daily_limit_cents"] * 10000
+                or spend["monthly_effective_micro_usd"] + cents * 10000 > spend["monthly_limit_cents"] * 10000
+            ):
+                return None
+            db.execute(
+                """INSERT INTO api_calls(id, run_id, kind, endpoint, reserved_cents, cost_micro_usd, remote_run_id, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, NULL, '', 'submitting', ?)""",
+                (call_id, run_id, kind, endpoint, cents, stamp()),
+            )
+        return call_id
+
+    def update_api_call(self, call_id: str, *, status: str, cost_micro_usd: int | None = None, remote_run_id: str | None = None) -> None:
+        with self.db() as db:
+            db.execute(
+                """UPDATE api_calls
+                   SET status=?,
+                       cost_micro_usd=COALESCE(?, cost_micro_usd),
+                       remote_run_id=CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE remote_run_id END
+                   WHERE id=?""",
+                (status, cost_micro_usd, remote_run_id, remote_run_id, remote_run_id, call_id),
+            )
+
     def reserve_monid(self, run, account, aid):
         # Commit the reservation before any billable request. A lost response cannot free this slot.
         with self.db() as db:
@@ -495,7 +594,8 @@ class Collection:
             budget = db.execute("SELECT monid_budget_cents FROM runs WHERE id=? AND account=?", (run,account)).fetchone()
             usage = db.execute("""SELECT COALESCE(SUM(monid_reserved_cents),0), MAX(monid_cost_micro_usd)
                                   FROM results WHERE run_id=?""", (run,)).fetchone()
-            if not budget or usage[0] >= budget[0] or (usage[1] or 0) > 10000 or self.previous_monid(db, account, aid, run):
+            call_usage = db.execute("SELECT COALESCE(SUM(reserved_cents),0) FROM api_calls WHERE run_id=?", (run,)).fetchone()[0]
+            if not budget or (usage[0] + call_usage) >= budget[0] or (usage[1] or 0) > 10000 or self.previous_monid(db, account, aid, run):
                 return False
             spend = self.spend_summary(db)
             if (spend["daily_effective_micro_usd"] + 10000 > spend["daily_limit_cents"] * 10000
@@ -607,8 +707,10 @@ class Collection:
                     if bad_host:
                         self.skip_monid(run, aid, f"来源站点（{bad_host}）近期原链连续失效，已跳过自动扣费")
                         return
-                slots = db.execute("""SELECT monid_budget_cents-(SELECT COALESCE(SUM(monid_reserved_cents),0)
-                      FROM results WHERE run_id=r.id) FROM runs r WHERE id=?""",(run,)).fetchone()[0]
+                slots = db.execute("""SELECT monid_budget_cents
+                      -(SELECT COALESCE(SUM(monid_reserved_cents),0) FROM results WHERE run_id=r.id)
+                      -(SELECT COALESCE(SUM(reserved_cents),0) FROM api_calls WHERE run_id=r.id)
+                      FROM runs r WHERE id=?""",(run,)).fetchone()[0]
                 spend = self.spend_summary(db)
             if slots < 1:
                 self.skip_monid(run, aid, "本轮 Monid 预算已用尽")
@@ -729,6 +831,25 @@ class Collection:
                 db.execute("UPDATE runs SET status='running',message='正在检索公开文章链接' WHERE id=?",(run,))
             if selected is None:
                 candidates, report = self.discover_candidates(account)
+                has_live = any(c.get("found_in_current_search") is True for c in candidates.values())
+                if not has_live and budget > 0 and monid_configured():
+                    import wechat_media
+                    mp_found, mp_warn = wechat_media.discover_mp_articles_via_monid(self, run, account, deadline)
+                    if mp_warn:
+                        report.setdefault("warnings", []).append(mp_warn)
+                    if mp_found:
+                        merged = dict(mp_found)
+                        for aid_k, item_v in candidates.items():
+                            if len(merged) >= LIMIT:
+                                break
+                            if aid_k not in merged:
+                                merged[aid_k] = item_v
+                        candidates = dict(list(merged.items())[:LIMIT])
+                        report["search_status"] = "ok"
+                        report.setdefault("source_status", {})["微信搜一搜"] = "ok"
+                        report["live_candidate_count"] = len(mp_found)
+                    else:
+                        report.setdefault("source_status", {})["微信搜一搜"] = "empty"
             else:
                 candidates = selected
                 report = {"search_status":"ok", "source_status":{"历史待补原链":"ok"}, "live_candidate_count":0}

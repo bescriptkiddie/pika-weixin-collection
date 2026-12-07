@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { isHosted, isMember, memberPage } from '@/site/session'
-import { Link as LinkIcon, Activity, UserRound, Plug, Database, Settings, ScrollText, ChevronLeft, ChevronRight, Workflow, Radio, BarChart3 } from 'lucide-vue-next'
+import { Link as LinkIcon, Activity, UserRound, Plug, Video, Database, Settings, ScrollText, ChevronLeft, ChevronRight, Workflow, Radio, BarChart3 } from 'lucide-vue-next'
 import { useArticlesStore } from '@/stores/articles'
 import { useConfigStore } from '@/stores/config'
 import { useContentItemsStore } from '@/stores/contentItems'
@@ -34,7 +34,13 @@ const allNavItems = [
   { name: '闭环', icon: Workflow, path: '/loop' },
   { name: '统计', icon: BarChart3, path: '/stats' },
   { name: '配置', icon: Settings, path: '/config' },
-  ...(isHosted ? [{ name: '公开链接采集', icon: LinkIcon, path: '/public-collection' }, { name: 'WorkBuddy / MCP', icon: Plug, path: '/mcp' }, { name: '监听记录', icon: Activity, path: '/monitor' }, { name: '我的账号', icon: UserRound, path: '/profile' }] : []),
+  ...(isHosted ? [
+    { name: '公开链接采集', icon: LinkIcon, path: '/public-collection' },
+    { name: '视频号采集', icon: Video, path: '/channels' },
+    { name: 'WorkBuddy / MCP', icon: Plug, path: '/mcp' },
+    { name: '监听记录', icon: Activity, path: '/monitor' },
+    { name: '我的账号', icon: UserRound, path: '/profile' },
+  ] : []),
   { name: '操作日志', icon: ScrollText, path: '/logs' },
 ]
 

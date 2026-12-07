@@ -11,9 +11,11 @@
 4. 微信扫码登录（无头 Chrome）使用独立临时用户目录与精简内存参数，支持前端随时点击「取消扫码」立即回收浏览器，并通过 `/run/wxcollect-qr/slot-0.lock` 全局文件锁限制并发浏览器实例数。
 5. 在[监听日志](https://wxcollect.ocworld.online/#/monitor)可切换当前监听与采集历史；管理员可筛选全部或指定账号，成员仅可见自身记录。
 
-## 公开链接采集、去重防呆与正文库
+## 公众号免登采集、视频号采集与去重防呆
 
-在[公开链接采集](https://wxcollect.ocworld.online/#/public-collection)输入公众号全名即可采集，不依赖微信后台会话：
+- **公众号按名采集（[公开链接采集](https://wxcollect.ocworld.online/#/public-collection)）**：输入任意公众号全名（如 `Alina霖子`、`叶小钗`）即可采集，无需微信后台扫码会话。先走国内必应（`cn.bing.com`）与公开目录检索 + 微信原文直抓；当公开检索无果或云端 IP 直抓触发微信验证页时，在授权预算内自动通过微信搜一搜定位 `gh_...` 账号主页文章列表并提取核验正文（同时缓存同主体的视频号 `v2_...@finder` 档案，避免重复检索扣费）。
+- **微信视频号采集（[视频号采集](https://wxcollect.ocworld.online/#/channels)）**：支持**按视频号博主拉取主页最新作品**、**按主题关键词搜索视频号（支持排序/时间/时长筛选）**、**粘贴视频号分享短链（`weixin.qq.com/sph/...`）提取详情**，以及在**已存视频号库**中全文检索文案与互动指标（点赞/收藏/转发/评论/时长）。
+- **订阅单号优先抓取**：扫码订阅列表支持「单独抓取」指定公众号；全量爬取时自动优先调度「新添加尚未抓过」的公众号，并在 `searchbiz` 预检与 `appmsgpublish` 之间增加防突发抖动缓冲。
 
 - **统一正文库**：顶部可一键切换「采集任务」与「已存正文库」，按公众号或关键词直接检索并阅读所有已核验保存的正文，无需逐个翻找历史任务。
 - **免费直抓优先 + 同题去重 + 失效源熔断**：站内已存同链接正文直接复用；新链接先由服务器直抓微信原文。仅在直抓受限且预算大于 0 时才考虑调用 Monid（单次固定核价 `$0.01`）。调用前自动剥离媒体转载后缀（如 `-虎嗅网`）并比对公开正文库及公众号后台采集库，已有同题正文自动跳过扣费；同一转载来源若近期连续出现无效原链亦自动熔断跳过扣费。
@@ -39,7 +41,7 @@
      }
    }
    ```
-3. Nginx 通过 `/internal/authorize-mcp` 校验密钥并按账号路由至该用户独立隔离的采集工作进程（空闲休眠后自动按需唤醒），内置 `list_accounts`、`search_articles`、`get_article`、`fetch_article_by_url`、`collect_account_articles`、`trigger_subscription_crawl` 共 6 项数据查询与采集工具。
+3. Nginx 通过 `/internal/authorize-mcp` 校验密钥并按账号路由至该用户独立隔离的采集工作进程（空闲休眠后自动按需唤醒），内置公众号与视频号共 **10 项数据查询与采集工具**：`list_accounts`、`search_articles`、`get_article`、`fetch_article_by_url`、`collect_account_articles`、`trigger_subscription_crawl`、`list_channels_videos`、`collect_channels_account`、`search_channels_videos`、`get_channels_video_detail`。
 
 ## 自动热备与恢复演练
 

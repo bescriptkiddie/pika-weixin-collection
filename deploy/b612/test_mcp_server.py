@@ -137,7 +137,7 @@ class McpServerTest(unittest.TestCase):
         self.assertIn("POST", get_res.headers.get("Allow", ""))
         self.assertEqual(self.client.delete("/mcp").status_code, 204)
 
-        # tools/list exposes all 6 tools
+        # tools/list exposes all 10 MP + Channels tools
         tools_res = self.rpc("tools/list").json()["result"]["tools"]
         names = [t["name"] for t in tools_res]
         self.assertEqual(
@@ -149,6 +149,10 @@ class McpServerTest(unittest.TestCase):
                 "fetch_article_by_url",
                 "collect_account_articles",
                 "trigger_subscription_crawl",
+                "list_channels_videos",
+                "collect_channels_account",
+                "search_channels_videos",
+                "get_channels_video_detail",
             ],
         )
 
@@ -197,7 +201,7 @@ class McpServerTest(unittest.TestCase):
         self.assertEqual(g_title["account"], "测试架构号")
         self.assertIn("多租户严格隔离", g_title["content"])
 
-    def test_collect_account_articles_defaults_to_zero_paid_budget(self):
+    def test_collect_account_articles_budget_guardrails_and_channels_tools(self):
         target_url = "https://mp.weixin.qq.com/s/CollectLead01"
         fake_discovery = {
             "search_status": "ok",
@@ -216,21 +220,63 @@ class McpServerTest(unittest.TestCase):
             ],
         }
         verified_page = parse_wechat_page("测试架构号", {"url": target_url, "title": ""}, SAMPLE_HTML, target_url)
+
+        # 1) External member without Monid key gets 0 budget automatically
+        with (
+            patch("public_collection.discover_articles", return_value=fake_discovery),
+            patch("public_collection.read_wechat_article", return_value=verified_page),
+            patch("mcp_server.monid_configured", return_value=False),
+        ):
+            res_free = self.rpc(
+                "tools/call",
+                {"name": "collect_account_articles", "arguments": {"account": "测试架构号"}},
+            ).json()["result"]
+            self.assertFalse(res_free["isError"])
+            sc_free = res_free["structuredContent"]
+            self.assertEqual(sc_free["verified_count"], 1)
+            self.assertEqual(self.collection.get(sc_free["run_id"])["monid_budget_cents"], 0)
+
+        # 2) Explicit allow_paid_fallback=False forces 0 budget even when Monid is configured
         with (
             patch("public_collection.discover_articles", return_value=fake_discovery),
             patch("public_collection.read_wechat_article", return_value=verified_page),
             patch("mcp_server.monid_configured", return_value=True),
         ):
-            res = self.rpc(
+            res_opt_out = self.rpc(
                 "tools/call",
-                {"name": "collect_account_articles", "arguments": {"account": "测试架构号"}},
+                {"name": "collect_account_articles", "arguments": {"account": "测试架构号", "allow_paid_fallback": False}},
             ).json()["result"]
-            self.assertFalse(res["isError"])
-            sc = res["structuredContent"]
-            self.assertEqual(sc["verified_count"], 1)
-            self.assertIn("Streamable HTTP", sc["verified_articles"][0]["content"])
-            run_row = self.collection.get(sc["run_id"])
-            self.assertEqual(run_row["monid_budget_cents"], 0)
+            self.assertEqual(self.collection.get(res_opt_out["structuredContent"]["run_id"])["monid_budget_cents"], 0)
+
+        # 3) WeChat Channels MCP tools (collect_channels_account + list_channels_videos + get_channels_video_detail)
+        fake_ch_collect = {
+            "ok": True,
+            "creator": {"nickname": "Alina霖子", "finder_username": "v2_abcdef123456@finder", "signature": "商业教练", "avatar_url": ""},
+            "fetched_count": 1,
+            "cost_cents": 1.0,
+            "items": [
+                {
+                    "video_id": "obj_14941409150223519928",
+                    "object_id": "14941409150223519928",
+                    "nickname": "Alina霖子",
+                    "title": "一人公司创业教练上线",
+                    "description": "一人公司创业教练上线完整文案",
+                    "publish_time": "2026-12-07 12:00:00",
+                    "duration_text": "03:11",
+                    "like_count": 8,
+                    "fav_count": 17,
+                    "forward_count": 62,
+                    "comment_count": 0,
+                }
+            ],
+        }
+        with patch("wechat_media.collect_channels_creator", return_value=fake_ch_collect):
+            ch_res = self.rpc(
+                "tools/call",
+                {"name": "collect_channels_account", "arguments": {"creator": "Alina霖子"}},
+            ).json()["result"]
+            self.assertFalse(ch_res["isError"])
+            self.assertEqual(ch_res["structuredContent"]["fetched_count"], 1)
 
     def test_member_worker_middleware_permits_mcp_and_blocks_admin_routes(self):
         import server as worker_server

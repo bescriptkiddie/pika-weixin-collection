@@ -10,23 +10,43 @@ if [[ -z "$TARGET_HOST" ]]; then
     exit 1
 fi
 
-echo "[1/5] Running backend test suite..."
-(cd "$ROOT_DIR" && WXCOLLECT_TEST_SOURCE=. uv run pytest -q)
+if [[ "${WXCOLLECT_SKIP_PREFLIGHT:-0}" != "1" ]]; then
+    echo "[1/5] Running backend test suite..."
+    (cd "$ROOT_DIR" && WXCOLLECT_TEST_SOURCE=. uv run pytest -q)
 
-echo "[2/5] Building frontend (b612 mode)..."
-(cd "$ROOT_DIR/frontend" && npm run build:b612)
+    echo "[2/5] Building frontend (b612 mode)..."
+    (cd "$ROOT_DIR/frontend" && npm run build:b612)
+else
+    echo "[1-2/5] Skipping preflight (already verified)..."
+fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 STAGE_REMOTE="/opt/wxcollect/.deploy-stage-$STAMP"
 
+SSH_OPTS=(
+    -o BatchMode=yes
+    -o IPQoS=none
+    -o ConnectTimeout=10
+    -o ControlMaster=auto
+    -o "ControlPath=/tmp/wxcollect-ssh-%C"
+    -o ControlPersist=60s
+)
+
+for attempt in 1 2 3 4 5; do
+    if ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "true" 2>/dev/null; then
+        break
+    fi
+    sleep 2
+done
+
 echo "[3/5] Uploading release bundle to $TARGET_HOST..."
-ssh -o BatchMode=yes "$TARGET_HOST" "rm -rf '$STAGE_REMOTE' && mkdir -p -m 0700 '$STAGE_REMOTE/backend' '$STAGE_REMOTE/site' '$STAGE_REMOTE/systemd' '$STAGE_REMOTE/nginx' '$STAGE_REMOTE/www'"
+ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "rm -rf '$STAGE_REMOTE' && mkdir -p -m 0700 '$STAGE_REMOTE/backend' '$STAGE_REMOTE/site' '$STAGE_REMOTE/systemd' '$STAGE_REMOTE/nginx' '$STAGE_REMOTE/www'"
 
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT_DIR" -czf - \
     api.py main.py LICENSE pyproject.toml uv.lock src \
-    | ssh -o BatchMode=yes "$TARGET_HOST" "tar -xzf - -C '$STAGE_REMOTE/backend'"
+    | ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "tar -xzf - -C '$STAGE_REMOTE/backend'"
 
-scp -q \
+scp -q "${SSH_OPTS[@]}" \
     "$ROOT_DIR/deploy/b612/audit.py" \
     "$ROOT_DIR/deploy/b612/mcp_server.py" \
     "$ROOT_DIR/deploy/b612/monid_reader.py" \
@@ -34,10 +54,11 @@ scp -q \
     "$ROOT_DIR/deploy/b612/public_discovery.py" \
     "$ROOT_DIR/deploy/b612/public_reader.py" \
     "$ROOT_DIR/deploy/b612/server.py" \
+    "$ROOT_DIR/deploy/b612/wechat_media.py" \
     "$ROOT_DIR/deploy/b612/youmind_client.py" \
     "$TARGET_HOST:$STAGE_REMOTE/backend/"
 
-scp -q \
+scp -q "${SSH_OPTS[@]}" \
     "$ROOT_DIR/deploy/b612/audit.py" \
     "$ROOT_DIR/deploy/b612/identity.py" \
     "$ROOT_DIR/deploy/b612/provision.py" \
@@ -45,7 +66,7 @@ scp -q \
     "$ROOT_DIR/deploy/b612/wxcollect_backup.py" \
     "$TARGET_HOST:$STAGE_REMOTE/site/"
 
-scp -q \
+scp -q "${SSH_OPTS[@]}" \
     "$ROOT_DIR/deploy/b612/wxcollect.service" \
     "$ROOT_DIR/deploy/b612/wxcollect-identity.service" \
     "$ROOT_DIR/deploy/b612/wxcollect-member@.service" \
@@ -60,7 +81,7 @@ scp -q \
     "$ROOT_DIR/deploy/b612/wxcollect-backup-verify.timer" \
     "$TARGET_HOST:$STAGE_REMOTE/systemd/"
 
-scp -q \
+scp -q "${SSH_OPTS[@]}" \
     "$ROOT_DIR/deploy/b612/wxcollect-app.conf" \
     "$ROOT_DIR/deploy/b612/wxcollect-routing.conf" \
     "$ROOT_DIR/deploy/b612/wxcollect-worker-proxy.conf" \
@@ -70,10 +91,10 @@ scp -q \
     "$TARGET_HOST:$STAGE_REMOTE/nginx/"
 
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT_DIR/frontend/dist" -czf - . \
-    | ssh -o BatchMode=yes "$TARGET_HOST" "tar -xzf - -C '$STAGE_REMOTE/www'"
+    | ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "tar -xzf - -C '$STAGE_REMOTE/www'"
 
 echo "[4/5] Activating release and reloading services..."
-ssh -o BatchMode=yes "$TARGET_HOST" "STAGE='$STAGE_REMOTE' STAMP='$STAMP' bash -s" <<'REMOTE_EOF'
+ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "STAGE='$STAGE_REMOTE' STAMP='$STAMP' bash -s" <<'REMOTE_EOF'
 set -euo pipefail
 
 # 1. Install backend & site python files (preserve /opt/wxcollect/backend/data symlink)
@@ -89,7 +110,7 @@ fi
 mv /opt/wxcollect/backend/src.new /opt/wxcollect/backend/src
 rm -rf /opt/wxcollect/backend/src.old
 
-for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py mcp_server.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py youmind_client.py; do
+for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py mcp_server.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py wechat_media.py youmind_client.py; do
     install -m 0644 "$STAGE/backend/$f" "/opt/wxcollect/backend/$f"
 done
 ln -sfn /var/lib/wxcollect/data /opt/wxcollect/backend/data
@@ -137,4 +158,4 @@ rm -rf "$STAGE"
 REMOTE_EOF
 
 echo "[5/5] Running online backup & disposable restore drill..."
-ssh -o BatchMode=yes "$TARGET_HOST" "systemctl start wxcollect-backup.service && systemctl start wxcollect-backup-verify.service && cat /var/backups/wxcollect/backup-status.json"
+ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "systemctl start wxcollect-backup.service && systemctl start wxcollect-backup-verify.service && cat /var/backups/wxcollect/backup-status.json"

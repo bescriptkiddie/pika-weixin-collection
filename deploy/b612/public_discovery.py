@@ -57,7 +57,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 def public_read(url, max_bytes=2_000_000):
     parts = safe_parts(url)
-    fixed_apis = {("www.bing.com", "/search"), ("api.github.com", "/search/issues")}
+    fixed_apis = {("cn.bing.com", "/search"), ("www.bing.com", "/search"), ("api.github.com", "/search/issues")}
     if not parts or ((parts.hostname, parts.path) not in fixed_apis and not publisher_page(url)):
         raise ValueError("unsupported public source")
     request = Request(url, headers={"User-Agent": "WXCollect/1.0 (public article discovery)"})
@@ -149,12 +149,19 @@ def publisher_links(account, document):
 
 
 def bing_search(query):
-    uri = "https://www.bing.com/search?" + urlencode({"q": query, "format": "rss", "setlang": "zh-Hans"})
-    root = etree.fromstring(public_read(uri, 512_000), parser=etree.XMLParser(resolve_entities=False, no_network=True))
-    if root.tag != "rss":
-        raise ValueError("invalid search response")
-    return [{"url": row.findtext("link"), "title": row.findtext("title"), "description": row.findtext("description")}
-            for row in root.findall("./channel/item")]
+    params = urlencode({"q": query, "format": "rss", "setlang": "zh-Hans"})
+    last_err = None
+    for host in ("cn.bing.com", "www.bing.com"):
+        try:
+            uri = f"https://{host}/search?{params}"
+            root = etree.fromstring(public_read(uri, 512_000), parser=etree.XMLParser(resolve_entities=False, no_network=True))
+            if root.tag != "rss":
+                raise ValueError("invalid search response")
+            return [{"url": row.findtext("link"), "title": row.findtext("title"), "description": row.findtext("description")}
+                    for row in root.findall("./channel/item")]
+        except Exception as exc:
+            last_err = exc
+    raise last_err or ValueError("invalid search response")
 
 
 def cli_search(query):

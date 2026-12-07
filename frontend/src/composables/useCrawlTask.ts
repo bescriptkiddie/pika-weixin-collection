@@ -141,12 +141,14 @@ export function useCrawlTask(reloadArticles: () => Promise<void>, reloadAuth: ()
     }
   }
 
-  async function start() {
+  async function start(accountName?: string | Event) {
     if (disabled.value) return
     busy.value = true
     error.value = ''
     try {
-      const response = await fetch('/api/crawl', { method: 'POST' })
+      const acct = typeof accountName === 'string' ? accountName.trim() : ''
+      const targetUrl = acct ? `/api/crawl?account=${encodeURIComponent(acct)}` : '/api/crawl'
+      const response = await fetch(targetUrl, { method: 'POST' })
       if (response.ok || response.status === 409 || response.status === 429) {
         const rejected = response.status === 429
         if (rejected) {

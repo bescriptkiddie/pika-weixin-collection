@@ -1,15 +1,14 @@
-"""Stateless MCP Streamable HTTP server exposing isolated per-user WeChat article tools.
+"""Stateless MCP Streamable HTTP server exposing isolated per-user WeChat MP & Channels tools.
 
 Designed for Tencent WorkBuddy (`type: "streamable-http"`) and standard MCP clients:
 - Stateless session handling across systemd socket sleep/wake cycles (`Mcp-Session-Id` echoed or issued, never 404'd)
 - `GET /mcp` returns 405 Method Not Allowed per MCP Streamable HTTP spec so idle SSE streams cannot pin member RAM
 - Blocking collection/HTTP work runs in worker threads (`asyncio.to_thread`) without stalling uvicorn's event loop
-- Strictly scoped to the current worker's `/var/lib/wxcollect/data` workspace; external members never touch paid Monid keys
+- Covers both 微信公众号 (Official Accounts) and 微信视频号 (WeChat Channels) within each user's isolated workspace
 """
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -23,11 +22,12 @@ from fastapi.responses import JSONResponse
 
 import api as backend_api
 from audit import has_body, public_article_url
-from monid_reader import monid_configured
+from monid_reader import monid_configured, read_monid_article
 import public_collection
-from public_collection import article_id, clean_article_title, stamp, titles_equivalent
+from public_collection import MAX_MONID_CENTS, article_id, clean_article_title, stamp, titles_equivalent
 from public_discovery import canonical_article
 from public_reader import read_wechat_article
+import wechat_media
 
 router = APIRouter()
 
@@ -44,18 +44,18 @@ SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 WORD_RE = re.compile(r"[\u3400-\u9fff]|[^\W_\u3400-\u9fff]+", re.UNICODE)
 
 SERVER_INSTRUCTIONS = (
-    "微信公众号文章数据与采集 MCP 服务（独立隔离工作区）。"
+    "微信公众号与视频号数据采集 MCP 服务（独立隔离工作区）。"
     "推荐调用顺序："
-    "1) 先调用 list_accounts 或 search_articles 查看工作区内已有的公众号与文章；"
-    "2) 需要阅读单篇完整正文时调用 get_article；"
-    "3) 若用户提供了 mp.weixin.qq.com 文章链接，直接调用 fetch_article_by_url 实时抓取核验并入库；"
-    "4) 若知识库中尚无目标公众号的文章，调用 collect_account_articles 免登录检索并核验公开文章，或调用 trigger_subscription_crawl 同步已扫码绑定的订阅号列表。"
+    "1) 公众号数据：先用 list_accounts / search_articles 查本地已存文章，读全文用 get_article；"
+    "若本地没有目标公众号文章，调用 collect_account_articles 按公众号名称直接抓取最新文章与正文，或传入 mp.weixin.qq.com 链接调用 fetch_article_by_url；"
+    "2) 视频号数据：先用 list_channels_videos 查本地已存视频号记录；需要拉取某位视频号博主主页作品时调用 collect_channels_account；"
+    "需要按主题关键词搜视频号时调用 search_channels_videos；给定视频号分享短链（weixin.qq.com/sph/...）或 video_id 时调用 get_channels_video_detail。"
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_accounts",
-        "description": "列出当前账号工作区内已收录或已订阅的全部微信公众号、已存正文字数/篇数统计及微信凭证/冷却状态。",
+        "description": "列出当前账号工作区内已收录或订阅的全部微信公众号、已存视频号博主概况及配额/冷却状态。",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -64,7 +64,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "search_articles",
-        "description": "在当前工作区的「公开核验正文库」与「订阅抓取库」中按公众号名称、关键词（匹配标题/正文/摘要/标签）和时间范围检索文章列表。",
+        "description": "在当前工作区的公众号「公开核验正文库」与「订阅抓取库」中按公众号名称、关键词（匹配标题/正文/摘要/标签）和时间范围检索文章列表。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -133,7 +133,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "fetch_article_by_url",
-        "description": "传入单篇微信公众号公开链接（https://mp.weixin.qq.com/s...），实时请求微信页面、核验发布公众号与可见正文并保存到当前工作区正文库，返回完整正文。",
+        "description": "传入单篇微信公众号链接（https://mp.weixin.qq.com/s...），自动抓取并核验发布公众号与完整正文（直抓受限时自动走核验通道兜底）并保存到工作区。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -143,7 +143,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "expected_account": {
                     "type": "string",
-                    "description": "期望的发布公众号名称（可选；留空则自动从微信原文页提取真实发布公众号）。",
+                    "description": "期望的发布公众号名称（可选；留空则自动从微信原文提取真实发布公众号）。",
+                },
+                "allow_paid_fallback": {
+                    "type": "boolean",
+                    "description": "当云端 IP 直抓遇到微信验证页时是否自动使用已配置的采集通道兜底（默认 true）。",
+                    "default": True,
                 },
             },
             "required": ["url"],
@@ -152,13 +157,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "collect_account_articles",
-        "description": "输入任意微信公众号名称，免微信登录自动检索公开文章链接、逐篇核验微信原文并提取完整正文入库（耗时约 5-45 秒）。当工作区尚无某公众号数据时使用。",
+        "description": "输入任意微信公众号名称（如 Alina霖子、叶小钗），免微信扫码自动发现该公众号最新文章列表、核验提取完整正文并入库。当工作区尚无某公众号文章或需拉取最新文章时使用。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "account": {
                     "type": "string",
-                    "description": "目标微信公众号名称（例如：叶小钗、数字生命卡兹克）。",
+                    "description": "目标微信公众号名称（例如：Alina霖子、叶小钗、数字生命卡兹克）。",
                 },
                 "include_full_text": {
                     "type": "boolean",
@@ -174,8 +179,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "allow_paid_fallback": {
                     "type": "boolean",
-                    "description": "公开直抓受限时是否允许付费兜底（默认 false，仅在管理员配置了外部额度时生效）。",
-                    "default": False,
+                    "description": "免费公开检索或直抓受限时是否允许调用已配置的微信搜一搜与正文通道（默认 true，受单轮与日/月额度硬上限保护）。",
+                    "default": True,
                 },
             },
             "required": ["account"],
@@ -184,16 +189,123 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "trigger_subscription_crawl",
-        "description": "触发当前工作区已扫码绑定的微信订阅号增量抓取任务（需已在网页端完成微信公众平台扫码并添加订阅号），可等待并返回最新抓取进度与新入库文章。",
+        "description": "触发当前工作区已扫码绑定的微信订阅号增量抓取任务（可指定单个 account 单独抓取，或留空按新号优先顺序抓取）。",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "account": {
+                    "type": "string",
+                    "description": "仅单独抓取某一个已订阅公众号名称（可选；留空则按未抓新号优先抓取全部订阅号）。",
+                },
                 "wait_seconds": {
                     "type": "integer",
-                    "description": "最多等待抓取执行的秒数（0-60，默认 25；传 0 则立即返回后台任务状态）。",
+                    "description": "最多等待抓取执行的秒数（0-60，默认 25）。",
                     "default": 25,
                     "minimum": 0,
                     "maximum": 60,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_channels_videos",
+        "description": "在当前工作区已入库的「微信视频号库」中按博主名称或文案关键词本地检索视频号作品列表（0 费用即时返回）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "creator": {
+                    "type": "string",
+                    "description": "视频号博主名称（可选，支持包含匹配）。",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "视频标题或文案关键词（可选，支持空格分隔多词）。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回条数（1-100，默认 20）。",
+                    "default": 20,
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "collect_channels_account",
+        "description": "输入微信视频号博主名称（如 Alina霖子）、sph 短号或 v2_...@finder，免扫码自动定位该视频号并拉取主页最新约 15 条视频作品（完整文案、发布时间、时长、点赞/收藏/转发/评论数、封面）入库。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "creator": {
+                    "type": "string",
+                    "description": "视频号博主名称（如 Alina霖子）、sph 短号或 v2_...@finder。",
+                },
+            },
+            "required": ["creator"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_channels_videos",
+        "description": "按关键词实时搜索微信视频号作品（支持按综合/最新/最热排序，以及按发布时间和视频时长筛选），自动保存至工作区视频号库并返回结果。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {
+                    "type": "string",
+                    "description": "视频号搜索关键词（1-100 字，例如：AI Agent、一人公司）。",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["default", "latest", "hot"],
+                    "description": "排序方式：default=综合相关，latest=最新发布，hot=最多点赞（默认 default）。",
+                    "default": "default",
+                },
+                "publish_time": {
+                    "type": "string",
+                    "enum": ["all", "day", "week", "half_year"],
+                    "description": "发布时间范围：all=不限，day=最近一天，week=最近一周，half_year=最近半年（默认 all）。",
+                    "default": "all",
+                },
+                "duration": {
+                    "type": "string",
+                    "enum": ["all", "short", "medium", "long"],
+                    "description": "时长筛选：all=不限，short=5分钟内，medium=5-10分钟，long=20分钟以上（默认 all）。",
+                    "default": "all",
+                },
+            },
+            "required": ["keyword"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_channels_video_detail",
+        "description": "读取或实时抓取单条微信视频号作品详情（完整文案、互动指标、时长、封面及媒体流信息）。支持传入本地 video_id、微信分享短链 https://weixin.qq.com/sph/...、object_id 或搜索返回的 export_id。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {
+                    "type": "string",
+                    "description": "工作区已存视频的 video_id（可选，命中本地库时 0 费用直接返回）。",
+                },
+                "share_url": {
+                    "type": "string",
+                    "description": "视频号分享短链（https://weixin.qq.com/sph/...，可选）。",
+                },
+                "object_id": {
+                    "type": "string",
+                    "description": "视频号作品纯数字 object_id（可选）。",
+                },
+                "object_nonce_id": {
+                    "type": "string",
+                    "description": "配套 object_nonce_id（可选）。",
+                },
+                "export_id": {
+                    "type": "string",
+                    "description": "搜索结果中的 export_id（export/... 开头，可选）。",
                 },
             },
             "additionalProperties": False,
@@ -247,12 +359,14 @@ def _parse_epoch(value: Any) -> float | None:
         return ts if ts > 0 else None
     iso = raw.replace("Z", "+00:00")
     try:
+        from datetime import datetime
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=public_collection.CN_TZ)
         return dt.timestamp()
     except ValueError:
         pass
+    from datetime import datetime
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             dt = datetime.strptime(raw, fmt).replace(tzinfo=public_collection.CN_TZ)
@@ -345,7 +459,6 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
         str(k).strip() for k in message_info.keys() if str(k).strip()
     }
     accounts_out = []
-    total_full_text = 0
     for name in all_names:
         entry = message_info.get(name) if isinstance(message_info.get(name), dict) else {}
         blogs = entry.get("blogs") if isinstance(entry.get("blogs"), list) else []
@@ -355,7 +468,6 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
         latest_sub = str(entry.get("latest_update_time") or "")
         latest_pub = str(pub_latest.get(name, ""))
         latest_activity = max(latest_sub, latest_pub)
-        total_full_text += pub_cnt + sub_full
         accounts_out.append({
             "account": name,
             "subscribed": name in name2fakeid,
@@ -375,14 +487,22 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
         reverse=True,
     )
 
+    channels_archive = wechat_media.list_archived_channel_videos(service, limit=1)
     creds = backend_api._public_credentials()
     policy = backend_api._policy_view(backend_api._read_policy())
     sched = service.read_schedule()
+    spend = service.spend_summary()
     payload = {
         "total_accounts": len(accounts_out),
         "accounts": accounts_out,
+        "channels_summary": {
+            "total_videos": channels_archive["total"],
+            "creators": channels_archive["creators"],
+        },
         "workspace_status": {
             "owner": service.owner,
+            "deep_collection_configured": monid_configured(),
+            "remaining_single_run_budget_cents": spend["effective_max_budget_cents"] if monid_configured() else 0,
             "wechat_credentials_configured": bool(creds.get("profiles")),
             "wechat_active_credential": creds.get("active") or "",
             "wechat_auth_valid": bool(backend_api._auth_state.get("valid", True)),
@@ -392,9 +512,9 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
         },
     }
     summary = (
-        f"当前工作区共有 {len(accounts_out)} 个公众号记录。"
-        if accounts_out
-        else "当前工作区暂无已存公众号记录。可直接调用 collect_account_articles 按公众号名称采集，或调用 fetch_article_by_url 抓取单篇微信链接。"
+        f"当前工作区共有 {len(accounts_out)} 个公众号记录、{channels_archive['total']} 条视频号作品记录。"
+        if (accounts_out or channels_archive["total"])
+        else "当前工作区暂无已存记录。可调用 collect_account_articles 按名采集公众号，或调用 collect_channels_account / search_channels_videos 采集视频号。"
     )
     return _tool_result(payload, summary)
 
@@ -527,10 +647,7 @@ def _run_search_articles(args: dict[str, Any]) -> dict[str, Any]:
 
     results.sort(key=lambda item: (item["_sort_ts"], item["_sort_secondary"]), reverse=True)
     total_matched = len(results)
-    sliced = []
-    for item in results[:limit]:
-        clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
-        sliced.append(clean_item)
+    sliced = [{k: v for k, v in item.items() if not k.startswith("_")} for item in results[:limit]]
 
     payload = {
         "total_matched": total_matched,
@@ -544,11 +661,11 @@ def _run_search_articles(args: dict[str, Any]) -> dict[str, Any]:
         "items": sliced,
     }
     if sliced:
-        summary = f"共匹配到 {total_matched} 篇文章，当前返回前 {len(sliced)} 篇。可调用 get_article 传入 article_id 读取全文。"
+        summary = f"共匹配到 {total_matched} 篇公众号文章，当前返回前 {len(sliced)} 篇。可调用 get_article 传入 article_id 读取全文。"
     else:
         summary = (
-            "未在当前工作区找到匹配文章。若需要采集新公众号文章，可调用 collect_account_articles（免登录公开核验）"
-            "或传入微信文章原链调用 fetch_article_by_url。"
+            "未在当前工作区找到匹配的公众号文章。若需获取该公众号最新文章，请直接调用 collect_account_articles；"
+            "若有微信文章链接，请调用 fetch_article_by_url。"
         )
     return _tool_result(payload, summary)
 
@@ -593,6 +710,24 @@ def _run_get_article(args: dict[str, Any]) -> dict[str, Any]:
         summary = f"已读取《{out['title']}》（{out['account']}，{out['word_count']} 字）。"
         return _tool_result(out, summary)
 
+    def _row_to_pub_article(row: Any) -> dict[str, Any]:
+        content = str(row["content"] or "")
+        return {
+            "article_id": str(row["id"]),
+            "store": "public_verified",
+            "account": str(row["account"]),
+            "publisher": str(row["publisher"] or row["account"]),
+            "title": str(row["title"]),
+            "author": str(row["author"] or ""),
+            "publish_time": str(row["fetched_at"] or ""),
+            "word_count": int(row["word_count"] or _count_words(content)),
+            "url": canonical_article(row["url"]) or str(row["url"] or ""),
+            "body_source": str(row["original_body_source"] or "wechat_public_html"),
+            "tags": [],
+            "summary": "",
+            "content": content,
+        }
+
     def _find_in_public() -> dict[str, Any] | None:
         with service.db() as db:
             rows = db.execute("""
@@ -628,24 +763,6 @@ def _run_get_article(args: dict[str, Any]) -> dict[str, Any]:
                 ):
                     return _row_to_pub_article(row)
         return None
-
-    def _row_to_pub_article(row: Any) -> dict[str, Any]:
-        content = str(row["content"] or "")
-        return {
-            "article_id": str(row["id"]),
-            "store": "public_verified",
-            "account": str(row["account"]),
-            "publisher": str(row["publisher"] or row["account"]),
-            "title": str(row["title"]),
-            "author": str(row["author"] or ""),
-            "publish_time": str(row["fetched_at"] or ""),
-            "word_count": int(row["word_count"] or _count_words(content)),
-            "url": canonical_article(row["url"]) or str(row["url"] or ""),
-            "body_source": str(row["original_body_source"] or "wechat_public_html"),
-            "tags": [],
-            "summary": "",
-            "content": content,
-        }
 
     def _find_in_subscriptions() -> dict[str, Any] | None:
         target_clean = clean_article_title(title_filter) if title_filter else ""
@@ -712,19 +829,20 @@ def _run_get_article(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"url", "expected_account"}
+    allowed = {"url", "expected_account", "allow_paid_fallback"}
     if set(args.keys()) - allowed:
         raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
     raw_url = _expect_optional_str(args, "url", 4096)
     expected_account = _expect_optional_str(args, "expected_account", 100)
+    allow_paid = _expect_bool(args, "allow_paid_fallback", True)
     if not raw_url:
         raise _ToolInputError("参数 url 不能为空")
 
-    canonical = canonical_article(raw_url)
+    canonical = wechat_media.normalize_mp_article_url(raw_url)
     if not canonical:
         return _tool_result(
             {"ok": False, "url": raw_url, "reason": "仅支持公开微信公众号文章原链（https://mp.weixin.qq.com/s/... 或 /s?__biz=...）"},
-            "链接格式不受支持：请提供以 https://mp.weixin.qq.com/s 开头的公众号文章链接。",
+            "链接格式不受支持：请提供以 mp.weixin.qq.com/s 开头的公众号文章链接。",
             is_error=True,
         )
 
@@ -760,6 +878,42 @@ def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
         return _tool_result(payload, f"已在工作区缓存中命中《{payload['title']}》（{payload['account']}）。")
 
     fetched = read_wechat_article(expected_account, {"url": canonical, "title": ""}, deadline=time.monotonic() + 20)
+    body_source = "wechat_public_html"
+    monid_call_id: str | None = None
+
+    if (fetched.get("status") != "verified" or not fetched.get("content") or not fetched.get("publisher")) and allow_paid and monid_configured():
+        direct_reason = str(fetched.get("reason") or "")
+        if direct_reason not in ("文章已删除、下架或不可公开查看", "微信提示原文需要付费", "微信要求登录后阅读全文"):
+            remote_holder: dict[str, str] = {"id": ""}
+
+            def _reserve() -> bool:
+                nonlocal monid_call_id
+                monid_call_id = service.reserve_api_call("mcp_url_article_detail", "/api/v1/wechat_mp/v2/fetch_article_detail_h5")
+                return monid_call_id is not None
+
+            def _save_rid(rid: str) -> None:
+                remote_holder["id"] = rid
+                if monid_call_id:
+                    service.update_api_call(monid_call_id, status="submitted", remote_run_id=rid)
+
+            m_res = read_monid_article(
+                expected_account,
+                {"url": canonical, "title": ""},
+                deadline=time.monotonic() + 65,
+                before_submit=_reserve,
+                on_run_id=_save_rid,
+            )
+            if monid_call_id:
+                service.update_api_call(
+                    monid_call_id,
+                    status="completed" if m_res.get("status") == "verified" else str(m_res.get("monid_status") or "failed"),
+                    cost_micro_usd=m_res.get("monid_cost_micro_usd"),
+                    remote_run_id=remote_holder["id"],
+                )
+            if m_res.get("status") == "verified" and m_res.get("content") and m_res.get("publisher"):
+                fetched = m_res
+                body_source = "monid_wechat"
+
     if fetched.get("status") != "verified" or not fetched.get("content") or not fetched.get("publisher"):
         err_payload = {
             "ok": False,
@@ -770,14 +924,14 @@ def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
         }
         return _tool_result(
             err_payload,
-            f"未能直接读取该微信文章正文：{err_payload['reason']}",
+            f"未能读取该微信文章正文：{err_payload['reason']}",
             is_error=True,
         )
 
     verified_account = str(fetched["publisher"]).strip()
     now_iso = stamp()
     run_id = uuid4().hex
-    saved_url = canonical_article(fetched.get("source_url")) or canonical
+    saved_url = canonical_article(fetched.get("source_url") or fetched.get("url")) or canonical
     saved_aid = article_id(saved_url)
 
     with service.db() as db:
@@ -789,7 +943,7 @@ def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
         db.execute(
             """INSERT INTO results(run_id, id, url, title, author, word_count, status, source, evidence_url, attribution,
                                    reason, fetched_at, found_in_current_search, body_source, publisher, direct_attempted, direct_status, direct_reason)
-               VALUES (?, ?, ?, ?, ?, ?, 'verified', 'publisher_source', ?, 'mcp_direct_url', ?, ?, 1, 'wechat_public_html', ?, 1, 'verified', ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, 'verified', 'publisher_source', ?, 'mcp_direct_url', ?, ?, 1, ?, ?, 1, 'verified', ?)""",
             (
                 run_id,
                 saved_aid,
@@ -800,13 +954,14 @@ def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
                 saved_url,
                 fetched["reason"],
                 now_iso,
+                body_source,
                 verified_account,
                 fetched["reason"],
             ),
         )
         db.execute(
             """INSERT OR IGNORE INTO articles(account, id, title, url, author, word_count, content, publisher, original_body_source)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'wechat_public_html')""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 verified_account,
                 saved_aid,
@@ -816,6 +971,7 @@ def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
                 int(fetched.get("word_count") or 0),
                 fetched["content"],
                 verified_account,
+                body_source,
             ),
         )
 
@@ -830,6 +986,7 @@ def _run_fetch_article_by_url(args: dict[str, Any]) -> dict[str, Any]:
         "author": str(fetched.get("author") or ""),
         "word_count": int(fetched.get("word_count") or 0),
         "url": saved_url,
+        "body_source": body_source,
         "content": str(fetched["content"]),
     }
     return _tool_result(payload, f"已抓取并核验入库：《{payload['title']}》（发布公众号：{verified_account}，{payload['word_count']} 字）。")
@@ -844,7 +1001,7 @@ def _run_collect_account_articles(args: dict[str, Any]) -> dict[str, Any]:
         raise _ToolInputError("参数 account（公众号名称）不能为空")
     include_full_text = _expect_bool(args, "include_full_text", True)
     max_full_text = _expect_int(args, "max_full_text_articles", 3, 1, 8) or 3
-    allow_paid = _expect_bool(args, "allow_paid_fallback", False)
+    allow_paid = _expect_bool(args, "allow_paid_fallback", True)
 
     service = public_collection.store()
     service.restore()
@@ -852,7 +1009,7 @@ def _run_collect_account_articles(args: dict[str, Any]) -> dict[str, Any]:
     budget = 0
     if allow_paid and monid_configured():
         spend = service.spend_summary()
-        budget = min(2, int(spend.get("effective_max_budget_cents") or 0))
+        budget = min(MAX_MONID_CENTS, int(spend.get("effective_max_budget_cents") or 0))
 
     attached_existing = False
     try:
@@ -878,7 +1035,7 @@ def _run_collect_account_articles(args: dict[str, Any]) -> dict[str, Any]:
         run_id = str(active["id"])
         attached_existing = True
 
-    wait_deadline = time.monotonic() + 115.0
+    wait_deadline = time.monotonic() + 145.0
     detail = service.get(run_id)
     while detail.get("status") in ("queued", "running") and time.monotonic() < wait_deadline:
         time.sleep(0.4)
@@ -923,24 +1080,27 @@ def _run_collect_account_articles(args: dict[str, Any]) -> dict[str, Any]:
         "status": detail.get("status"),
         "still_running": still_running,
         "message": detail.get("message"),
+        "monid_budget_cents": detail.get("monid_budget_cents"),
+        "monid_cost_cents": detail.get("monid_cost_cents"),
         "discovered_count": detail.get("discovered_count", 0),
         "verified_count": len(verified_articles),
         "verified_articles": verified_articles,
         "unverified_leads": other_leads,
     }
     if verified_articles:
-        summary = f"公众号「{account}」公开采集完成（状态：{detail.get('status')}），已核验 {len(verified_articles)} 篇正文。"
+        summary = f"公众号「{account}」采集完成（状态：{detail.get('status')}），共发现 {detail.get('discovered_count', 0)} 篇，已核验入库 {len(verified_articles)} 篇正文。"
     elif still_running:
         summary = f"公众号「{account}」采集仍在后台继续核验中（run_id={run_id}），稍后可调用 search_articles 查看入库结果。"
     else:
-        summary = f"公众号「{account}」公开检索结束：{detail.get('message') or '暂未发现可直接核验的公开微信原链'}。"
+        summary = f"公众号「{account}」检索结束：{detail.get('message') or '暂未发现可直接核验的公开微信原链'}。"
     return _tool_result(payload, summary)
 
 
 def _run_trigger_subscription_crawl(args: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"wait_seconds"}
+    allowed = {"account", "wait_seconds"}
     if set(args.keys()) - allowed:
         raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    target_account = _expect_optional_str(args, "account", 100)
     wait_seconds = _expect_int(args, "wait_seconds", 25, 0, 60)
     if wait_seconds is None:
         wait_seconds = 25
@@ -954,7 +1114,7 @@ def _run_trigger_subscription_crawl(args: dict[str, Any]) -> dict[str, Any]:
                 "reason": "当前工作区尚未添加任何微信订阅公众号。",
                 "suggestion": "如需免扫码直接获取文章，请改用 collect_account_articles 或 fetch_article_by_url；如需订阅定期同步，请先在网页端扫码登录并添加公众号。",
             },
-            "当前工作区尚未配置订阅公众号，建议使用 collect_account_articles 免登录采集。",
+            "当前工作区尚未配置订阅公众号，建议使用 collect_account_articles 免扫码采集。",
             is_error=True,
         )
 
@@ -964,15 +1124,20 @@ def _run_trigger_subscription_crawl(args: dict[str, Any]) -> dict[str, Any]:
         attached_running = True
     else:
         try:
-            started = backend_api.start_crawl()
+            started = backend_api.start_crawl(account=target_account or None)
             task_id = str(started.get("task_id") or "")
         except HTTPException as exc:
             if exc.status_code == 409 and backend_api._crawl_state.get("running"):
                 attached_running = True
             else:
                 return _tool_result(
-                    {"ok": False, "status_code": exc.status_code, "reason": str(exc.detail)},
-                    f"无法启动订阅抓取：{exc.detail}",
+                    {
+                        "ok": False,
+                        "status_code": exc.status_code,
+                        "reason": str(exc.detail),
+                        "suggestion": "微信公众平台订阅接口限频期间，可直接改用 collect_account_articles 免会话获取公众号文章。",
+                    },
+                    f"无法启动订阅抓取：{exc.detail}（可改用 collect_account_articles 免会话直接抓取）。",
                     is_error=True,
                 )
 
@@ -990,7 +1155,7 @@ def _run_trigger_subscription_crawl(args: dict[str, Any]) -> dict[str, Any]:
     if status_dict.get("running"):
         summary = (
             f"订阅增量抓取正在后台运行（已完成 {status_dict.get('done')}/{status_dict.get('total')} 个公众号，"
-            f"当前新增 {status_dict.get('new_articles')} 篇）。由于防封限频间隔保护，剩余账号将继续在后台完成，稍后可调用 search_articles 查看新文章。"
+            f"当前新增 {status_dict.get('new_articles')} 篇）。稍后可调用 search_articles 查看新文章。"
         )
     else:
         summary = (
@@ -1000,6 +1165,99 @@ def _run_trigger_subscription_crawl(args: dict[str, Any]) -> dict[str, Any]:
     return _tool_result(payload, summary)
 
 
+def _run_list_channels_videos(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"creator", "query", "limit"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    creator = _expect_optional_str(args, "creator", 100)
+    query = _expect_optional_str(args, "query", 200)
+    limit = _expect_int(args, "limit", 20, 1, 100) or 20
+
+    res = wechat_media.list_archived_channel_videos(
+        public_collection.store(),
+        creator=creator,
+        query=query,
+        limit=limit,
+    )
+    if res["items"]:
+        summary = f"工作区视频号库共匹配 {res['filtered_count']} 条记录（库内总计 {res['total']} 条）。"
+    else:
+        summary = "当前工作区尚未找到匹配的视频号记录。可调用 collect_channels_account 按博主名拉取，或调用 search_channels_videos 按关键词全网搜视频号。"
+    return _tool_result(res, summary)
+
+
+def _run_collect_channels_account(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"creator"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    creator = _expect_optional_str(args, "creator", 256)
+    if not creator:
+        raise _ToolInputError("参数 creator（视频号博主名称或标识）不能为空")
+    try:
+        res = wechat_media.collect_channels_creator(public_collection.store(), creator)
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "creator": creator, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    nick = (res.get("creator") or {}).get("nickname") or creator
+    summary = f"已拉取并入库视频号博主「{nick}」主页最新 {res['fetched_count']} 条作品。"
+    return _tool_result(res, summary)
+
+
+def _run_search_channels_videos(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"keyword", "sort", "publish_time", "duration"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    keyword = _expect_optional_str(args, "keyword", 100)
+    if not keyword:
+        raise _ToolInputError("参数 keyword 不能为空")
+    sort = _expect_optional_str(args, "sort", 20) or "default"
+    publish_time = _expect_optional_str(args, "publish_time", 20) or "all"
+    duration = _expect_optional_str(args, "duration", 20) or "all"
+    try:
+        res = wechat_media.search_channels_by_keyword(
+            public_collection.store(),
+            keyword,
+            sort=sort,
+            publish_time=publish_time,
+            duration=duration,
+        )
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "keyword": keyword, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    summary = f"视频号关键词「{keyword}」搜索完成：共入库并返回 {res['fetched_count']} 条视频记录。"
+    return _tool_result(res, summary)
+
+
+def _run_get_channels_video_detail(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"video_id", "share_url", "object_id", "object_nonce_id", "export_id"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    video_id = _expect_optional_str(args, "video_id", 128)
+    share_url = _expect_optional_str(args, "share_url", 256)
+    object_id = _expect_optional_str(args, "object_id", 64)
+    object_nonce_id = _expect_optional_str(args, "object_nonce_id", 128)
+    export_id = _expect_optional_str(args, "export_id", 256)
+
+    service = public_collection.store()
+    if video_id and not (share_url or object_id or export_id):
+        local = wechat_media.get_archived_channel_video(service, video_id)
+        if local is not None:
+            return _tool_result({"ok": True, "cached": True, "video": local}, f"已读取本地视频号记录：《{local['title']}》（{local['nickname']}）。")
+        return _tool_result({"ok": False, "video_id": video_id, "reason": "工作区未找到该 video_id"}, "工作区未找到该 video_id。", is_error=True)
+
+    try:
+        res = wechat_media.fetch_single_channels_video(
+            service,
+            share_url=share_url,
+            object_id=object_id,
+            object_nonce_id=object_nonce_id,
+            export_id=export_id,
+        )
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    v = res["video"]
+    summary = f"已获取视频号作品详情：《{v['title']}》（博主：{v['nickname'] or '未知'}，点赞 {v['like_count']} / 转发 {v['forward_count']}）。"
+    return _tool_result(res, summary)
+
+
 TOOL_HANDLERS = {
     "list_accounts": _run_list_accounts,
     "search_articles": _run_search_articles,
@@ -1007,6 +1265,10 @@ TOOL_HANDLERS = {
     "fetch_article_by_url": _run_fetch_article_by_url,
     "collect_account_articles": _run_collect_account_articles,
     "trigger_subscription_crawl": _run_trigger_subscription_crawl,
+    "list_channels_videos": _run_list_channels_videos,
+    "collect_channels_account": _run_collect_channels_account,
+    "search_channels_videos": _run_search_channels_videos,
+    "get_channels_video_detail": _run_get_channels_video_detail,
 }
 
 
@@ -1045,7 +1307,6 @@ async def _dispatch_message(msg: Any) -> tuple[dict[str, Any] | None, str | None
             return None, None
         return _jsonrpc_error(msg_id, -32600, "Missing JSON-RPC method"), None
 
-    # JSON-RPC notifications (no "id" member) must not produce a JSON-RPC response object.
     if not has_id:
         return None, None
 
@@ -1067,7 +1328,7 @@ async def _dispatch_message(msg: Any) -> tuple[dict[str, Any] | None, str | None
                 },
                 "serverInfo": {
                     "name": "wxcollect-mcp",
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                 },
                 "instructions": SERVER_INSTRUCTIONS,
             },
@@ -1161,8 +1422,6 @@ async def handle_mcp_post(request: Request) -> Response:
 @router.get("/mcp", include_in_schema=False)
 @router.get("/mcp/", include_in_schema=False)
 async def handle_mcp_get() -> Response:
-    # Per MCP Streamable HTTP spec: return 405 when server does not expose a standalone SSE GET stream.
-    # This prevents MCP clients from holding long-lived idle connections that keep member workers in RAM.
     return Response(status_code=405, headers={"Allow": "POST, DELETE, OPTIONS", "Cache-Control": "no-store"})
 
 

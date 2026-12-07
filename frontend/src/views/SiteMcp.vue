@@ -34,19 +34,23 @@ const problem = ref('')
 const copiedTarget = ref('')
 
 const promptExamples = [
-  '帮我看看我的公众号库里目前有哪些公众号、各自有多少篇已存正文？',
-  '帮我采集「数字生命卡兹克」最近的公开文章，挑重点给我整理一份摘要。',
-  '在我已存的公众号文章里搜索和 Agent 工作流相关的内容，并调出原文分析。',
-  '帮我抓取这篇微信文章正文并提炼核心论点：https://mp.weixin.qq.com/s/示例链接',
+  '帮我采集「Alina霖子」最近的公众号文章和视频号作品，对比整理她的核心观点。',
+  '帮我搜一下微信视频号里最近一周最热的「AI Agent」内容，挑重点整理文案。',
+  '在我已存的公众号文章与视频号库里搜索和「一人公司」相关的内容，并调出原文分析。',
+  '帮我提取这篇公众号链接 https://mp.weixin.qq.com/s/... 或视频号短链 https://weixin.qq.com/sph/... 的完整内容。',
 ]
 
 const capabilityList = [
-  { name: 'list_accounts', desc: '查看你工作区内已收录或订阅的全部公众号、正文字数/篇数与冷却状态' },
-  { name: 'search_articles', desc: '按公众号名称、正文/标题关键词、最近天数跨库检索文章' },
-  { name: 'get_article', desc: '按文章 ID、微信链接或标题调取单篇完整核验正文' },
-  { name: 'fetch_article_by_url', desc: '发送任意 mp.weixin.qq.com 公开链接，实时抓取核验发布号与正文并入库' },
-  { name: 'collect_account_articles', desc: '直接说出公众号名称，免微信登录自动发现并核验公开文章正文' },
-  { name: 'trigger_subscription_crawl', desc: '若已在网页端扫码绑定微信订阅列表，可远程触发增量同步' },
+  { name: 'list_accounts', desc: '查看工作区内已收录/已订阅的全部公众号、视频号博主概况与配额状态' },
+  { name: 'search_articles', desc: '按公众号名称、正文/标题关键词、最近天数跨库检索公众号文章' },
+  { name: 'get_article', desc: '按文章 ID、微信链接或标题调取单篇公众号完整核验正文' },
+  { name: 'fetch_article_by_url', desc: '发送任意 mp.weixin.qq.com 链接，自动抓取核验发布号与完整正文并入库' },
+  { name: 'collect_account_articles', desc: '直接报公众号名字（免扫码），自动发现公众号历史文章并核验提取正文入库' },
+  { name: 'trigger_subscription_crawl', desc: '远程触发已扫码绑定的微信订阅抓取（支持指定单个公众号优先抓取）' },
+  { name: 'list_channels_videos', desc: '按博主名或关键词在工作区已存视频号库中本地秒查作品与文案' },
+  { name: 'collect_channels_account', desc: '输入视频号博主名称或 sph 短号（免扫码），拉取主页最新约 15 条视频文案与互动数据' },
+  { name: 'search_channels_videos', desc: '按关键词全网搜索微信视频号作品（支持最新/最热排序、时间范围与时长筛选）' },
+  { name: 'get_channels_video_detail', desc: '发送视频号分享短链 weixin.qq.com/sph/... 或作品 ID，读取完整文案、互动指标与媒体流信息' },
 ]
 
 const activeTokenDisplay = computed(() =>
@@ -274,7 +278,7 @@ onMounted(() => {
         </ul>
 
         <details class="mcp-tools-details">
-          <summary>查看已向 WorkBuddy 开放的 6 项数据与采集工具</summary>
+          <summary>查看已向 WorkBuddy 开放的 10 项公众号与视频号工具</summary>
           <ul class="mcp-tool-list">
             <li v-for="cap in capabilityList" :key="cap.name">
               <code>{{ cap.name }}</code>：{{ cap.desc }}

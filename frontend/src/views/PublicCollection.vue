@@ -120,7 +120,7 @@ function bodyLabel(source: PublicResult['body_source'], original?: PublicResult[
 
 const unknownBodies = computed(() => detail.value
   ? detail.value.verified_count - (detail.value.direct_verified_count || 0) - (detail.value.cached_verified_count || 0) - (detail.value.youmind_verified_count || 0) - (detail.value.monid_verified_count || 0) : 0)
-const searchLabels: Record<string, string> = { ok: '已完成', partial: '部分可用', unavailable: '暂不可用' }
+const searchLabels: Record<string, string> = { ok: '已完成', partial: '部分可用', unavailable: '暂不可用', empty: '未命中账号' }
 const checkedSources = computed(() => Object.entries(detail.value?.source_status || {})
   .filter(([, state]) => state !== 'skipped')
   .map(([name, state]) => `${name === 'GitHub' ? '公开目录' : name} ${searchLabels[state] || state}`))

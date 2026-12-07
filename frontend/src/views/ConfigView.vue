@@ -912,17 +912,28 @@ async function doCoverRefill() {
               </div>
             </div>
 
-            <!-- Delete button: shown on hover, in footer -->
-            <button
-              class="mt-2 w-full flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs text-[var(--color-muted-foreground)] opacity-0 group-hover:opacity-100 hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-900/20 transition-all"
-              :class="deletingName === acc.name ? '!opacity-100 !text-red-500' : ''"
-              @click.stop="removeAccount(acc.name)"
-              title="从追踪列表中移除"
-            >
-              <Loader2 v-if="deletingName === acc.name" class="h-3 w-3 animate-spin" />
-              <Trash2 v-else class="h-3 w-3" />
-              <span>{{ deletingName === acc.name ? '移除中...' : '移除' }}</span>
-            </button>
+            <!-- Single-crawl + Delete buttons -->
+            <div class="mt-2 flex items-center gap-1.5" :class="acc.article_count === 0 ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 transition-opacity'">
+              <button
+                class="flex-1 flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs text-[var(--color-primary)] hover:bg-[var(--color-accent)] disabled:opacity-40 transition-all"
+                :disabled="crawlDisabled"
+                @click.stop="startCrawl(acc.name)"
+                title="仅单独抓取此公众号"
+              >
+                <RefreshCw class="h-3 w-3" />
+                <span>单独抓取</span>
+              </button>
+              <button
+                class="flex-1 flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs text-[var(--color-muted-foreground)] hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-900/20 transition-all"
+                :class="deletingName === acc.name ? '!opacity-100 !text-red-500' : ''"
+                @click.stop="removeAccount(acc.name)"
+                title="从追踪列表中移除"
+              >
+                <Loader2 v-if="deletingName === acc.name" class="h-3 w-3 animate-spin" />
+                <Trash2 v-else class="h-3 w-3" />
+                <span>{{ deletingName === acc.name ? '移除中...' : '移除' }}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

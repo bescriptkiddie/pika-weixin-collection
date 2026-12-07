@@ -1033,10 +1033,32 @@ def _check_auth_valid(id_info=None) -> tuple[str, str]:
     return "ok", ""
 
 
-def _reserve_crawl(trigger):
+def _prioritized_targets(raw_targets: dict[str, str], target_account: str | None = None) -> dict[str, str]:
+    if target_account:
+        clean = target_account.strip()
+        if clean not in raw_targets:
+            raise HTTPException(status_code=404, detail=f"公众号「{clean}」不在订阅列表中")
+        return {clean: raw_targets[clean]}
+    if len(raw_targets) <= 1:
+        return raw_targets
+    msg_info = _read_message_info()
+
+    def _sort_key(item: tuple[str, str]) -> tuple[bool, str]:
+        entry = msg_info.get(item[0]) if isinstance(msg_info.get(item[0]), dict) else {}
+        blogs = entry.get("blogs") if isinstance(entry.get("blogs"), list) else []
+        has_active = any(isinstance(b, dict) and not b.get("is_deleted") for b in blogs)
+        last_t = str(entry.get("latest_update_time") or "")
+        if last_t.startswith("2000-01-01"):
+            last_t = ""
+        return (has_active, last_t)
+
+    return dict(sorted(raw_targets.items(), key=_sort_key))
+
+
+def _reserve_crawl(trigger, target_account: str | None = None):
     # Publish the reservation before launching the thread. Both scheduler and HTTP use this lock.
     with _crawl_lock:
-        targets = _read_name2fakeid()
+        targets = _prioritized_targets(_read_name2fakeid(), target_account)
         profiles = _load_credentials()
         snapshot = monitor.load_json("id_info.json")
         matches = [p["name"] for p in profiles.get("profiles", [])
@@ -1179,6 +1201,9 @@ def _execute_crawl(task, targets, snapshot):
         new_total = 0  # 本次爬取新增文章的累计数
 
         # ── 第五步：逐个公众号爬取（账号之间按策略 sleep，避免触发 freq control）──
+        # 预检 searchbiz 请求刚完成时留出短缓冲，防止与首个 appmsgpublish 请求背靠背撞上微信突发频控
+        if policy["page_delay_seconds"] > 0:
+            _policy_sleep(min(2.5, policy["page_delay_seconds"]), 0.4)
         first_account = True
         for oa_name, fakeid in name2fakeid.items():
             if first_account:
@@ -1290,12 +1315,12 @@ def _execute_crawl(task, targets, snapshot):
 
 
 @app.post("/api/crawl")
-def start_crawl():
+def start_crawl(account: str | None = None):
     """
-    启动后台爬取任务。
+    启动后台爬取任务（可选传入 ?account=公众号名 仅单独抓取指定公众号）。
     同一时间只允许一个爬取任务运行，重复调用返回 409 冲突。
     """
-    reservation = _reserve_crawl("manual")
+    reservation = _reserve_crawl("manual", target_account=account)
     try:
         threading.Thread(target=_run_crawl, args=reservation, daemon=True).start()
     except Exception:

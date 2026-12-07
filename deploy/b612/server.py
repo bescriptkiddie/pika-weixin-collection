@@ -17,9 +17,11 @@ import api as backend_api
 from api import app
 import public_collection
 from public_collection import router as public_collection_router
+from wechat_media import router as channels_router
 from mcp_server import router as mcp_router
 
 app.include_router(public_collection_router)
+app.include_router(channels_router)
 app.include_router(mcp_router)
 
 DATA = Path("/var/lib/wxcollect/data")
@@ -35,6 +37,7 @@ MEMBER_API = re.compile(
     r"/api/(?:accounts(?:/[^/]+(?:/corpus)?)?|auth/(?:status|check|login(?:/(?:status|cancel))?|qrcode|credentials(?:/[^/]+)?)|"
     r"crawl(?:/(?:schedule|policy|status))?|cache/(?:preview|clear)|covers/refill(?:/preview)?|"
     r"articles/remove|logs|monitor/(?:activity|subscriptions)|"
+    r"channels/(?:status|provider-key|videos(?:/[A-Za-z0-9_-]+)?|collect-creator|search|fetch-detail)|"
     r"public-collection/(?:status|settings|schedule|articles(?:/[a-f0-9]+)?|"
     r"runs(?:/[a-f0-9-]+(?:/(?:reconcile|articles/[a-f0-9]+))?)?))"
 )

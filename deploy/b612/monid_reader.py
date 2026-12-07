@@ -22,14 +22,27 @@ ARTICLE_TIMEOUT = 110
 STATUS_TIMEOUT = 12
 
 
+def member_monid_key_path() -> Path:
+    return Path.home() / ".config" / "wxcollect" / "monid.key"
+
+
 def _key():
-    path = Path(os.environ.get("WXCOLLECT_MONID_KEY_FILE", "/etc/wxcollect/monid/api-key"))
-    try:
-        with path.open("r", encoding="ascii") as f:
-            key = f.read(4097).strip()
-    except (OSError, UnicodeError):
-        return ""
-    return key if 0 < len(key) <= 4096 and re.fullmatch(r"[!-~]+", key) else ""
+    candidates = []
+    env_path = os.environ.get("WXCOLLECT_MONID_KEY_FILE")
+    if env_path:
+        candidates.append(Path(env_path))
+    else:
+        candidates.append(Path("/etc/wxcollect/monid/api-key"))
+        candidates.append(member_monid_key_path())
+    for path in candidates:
+        try:
+            with path.open("r", encoding="ascii") as f:
+                key = f.read(4097).strip()
+            if 0 < len(key) <= 4096 and re.fullmatch(r"[!-~]+", key):
+                return key
+        except (OSError, UnicodeError):
+            continue
+    return ""
 
 
 def monid_configured():
@@ -125,8 +138,8 @@ def _verify(account, out, data):
     if not isinstance(item, dict) or _string(item, "_content_type").lower() != "article":
         return "Monid 未返回可核验的微信文章类型"
     title, publisher = _string(item, "title"), _string(item, "nick_name")
-    if not publisher or normalized(account) != normalized(publisher):
-        return "Monid 返回的微信发布公众号与所选账号不一致"
+    if not publisher or (account and normalized(account) != normalized(publisher)):
+        return "Monid 未返回明确的发布公众号" if not publisher else "Monid 返回的微信发布公众号与所选账号不一致"
     if not title or title in {"微信公众平台", "安全验证", "微信测试"}:
         return "Monid 未返回有效的微信文章标题"
     out.update(title=title[:500], publisher=publisher[:160], author=_string(item, "author")[:160])
