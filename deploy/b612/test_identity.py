@@ -34,6 +34,9 @@ class IdentityTest(unittest.TestCase):
                        WX_PROVISION_SIGNAL=str(cls.signal), WX_WORKER_SOCKET_DIR=str(cls.sockets))
         cls.cli("bootstrap-admin", "old-password\n")
         cls.cli("bootstrap-admin", "ignored-password\n")
+        cls.http = requests.Session()
+        cls.http.trust_env = False
+        cls.addClassCleanup(cls.http.close)
         # Pass a bound listening socket to avoid a race between port selection and startup.
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -66,7 +69,7 @@ class IdentityTest(unittest.TestCase):
             headers["Origin"] = origin
         if token:
             headers["Cookie"] = f"{COOKIE}={token}"
-        return requests.request(method, cls.url + path, headers=headers, json=data, timeout=12)
+        return cls.http.request(method, cls.url + path, headers=headers, json=data, timeout=12)
 
     def token(self, username, password):
         r = self.call("POST", "/api/site/login", {"username": username, "password": password})
@@ -237,16 +240,16 @@ class IdentityTest(unittest.TestCase):
         self.assertNotIn("token", listing1["tokens"][0])
 
         # /internal/authorize-mcp validates Bearer token without Cookie
-        unauth = requests.get(self.url + "/internal/authorize-mcp", timeout=5)
+        unauth = self.http.get(self.url + "/internal/authorize-mcp", timeout=5)
         self.assertEqual(unauth.status_code, 401)
-        bad_auth = requests.get(
+        bad_auth = self.http.get(
             self.url + "/internal/authorize-mcp",
             headers={"Authorization": "Bearer wxc_" + "A" * 43},
             timeout=5,
         )
         self.assertEqual(bad_auth.status_code, 401)
 
-        ok_auth = requests.get(
+        ok_auth = self.http.get(
             self.url + "/internal/authorize-mcp",
             headers={"Authorization": f"Bearer {raw_key}"},
             timeout=5,
@@ -270,7 +273,7 @@ class IdentityTest(unittest.TestCase):
 
         # Disabling user immediately blocks MCP Bearer token
         self.assertEqual(self.call("PATCH", "/api/site/users/mcp_member", {"enabled": False}, admin).status_code, 200)
-        disabled_auth = requests.get(
+        disabled_auth = self.http.get(
             self.url + "/internal/authorize-mcp",
             headers={"Authorization": f"Bearer {raw_key}"},
             timeout=5,
@@ -281,7 +284,7 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(self.call("PATCH", "/api/site/users/mcp_member", {"enabled": True}, admin).status_code, 200)
         member = self.token("mcp_member", "mcp-password-1")
         self.assertEqual(self.call("DELETE", f"/api/site/mcp-tokens/{body['id']}", token=member).status_code, 204)
-        revoked_auth = requests.get(
+        revoked_auth = self.http.get(
             self.url + "/internal/authorize-mcp",
             headers={"Authorization": f"Bearer {raw_key}"},
             timeout=5,

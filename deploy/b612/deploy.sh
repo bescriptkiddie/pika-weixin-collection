@@ -12,7 +12,7 @@ fi
 
 if [[ "${WXCOLLECT_SKIP_PREFLIGHT:-0}" != "1" ]]; then
     echo "[1/5] Running backend test suite..."
-    (cd "$ROOT_DIR" && WXCOLLECT_TEST_SOURCE=. uv run pytest -q)
+    (cd "$ROOT_DIR" && NO_PROXY=127.0.0.1,localhost WXCOLLECT_TEST_SOURCE=. uv run pytest -q)
 
     echo "[2/5] Building frontend (b612 mode)..."
     (cd "$ROOT_DIR/frontend" && npm run build:b612)
@@ -21,6 +21,7 @@ else
 fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+REVISION="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 STAGE_REMOTE="/opt/wxcollect/.deploy-stage-$STAMP"
 
 SSH_OPTS=(
@@ -55,6 +56,7 @@ scp -q "${SSH_OPTS[@]}" \
     "$ROOT_DIR/deploy/b612/public_reader.py" \
     "$ROOT_DIR/deploy/b612/server.py" \
     "$ROOT_DIR/deploy/b612/wechat_media.py" \
+    "$ROOT_DIR/deploy/b612/xhs_media.py" \
     "$ROOT_DIR/deploy/b612/youmind_client.py" \
     "$TARGET_HOST:$STAGE_REMOTE/backend/"
 
@@ -94,7 +96,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT_DIR/frontend/dist" -czf - . \
     | ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "tar -xzf - -C '$STAGE_REMOTE/www'"
 
 echo "[4/5] Activating release and reloading services..."
-ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "STAGE='$STAGE_REMOTE' STAMP='$STAMP' bash -s" <<'REMOTE_EOF'
+ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "STAGE='$STAGE_REMOTE' STAMP='$STAMP' REVISION='$REVISION' bash -s" <<'REMOTE_EOF'
 set -euo pipefail
 
 # 1. Install backend & site python files (preserve /opt/wxcollect/backend/data symlink)
@@ -110,7 +112,7 @@ fi
 mv /opt/wxcollect/backend/src.new /opt/wxcollect/backend/src
 rm -rf /opt/wxcollect/backend/src.old
 
-for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py mcp_server.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py wechat_media.py youmind_client.py; do
+for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py mcp_server.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py wechat_media.py xhs_media.py youmind_client.py; do
     install -m 0644 "$STAGE/backend/$f" "/opt/wxcollect/backend/$f"
 done
 ln -sfn /var/lib/wxcollect/data /opt/wxcollect/backend/data
@@ -119,6 +121,7 @@ for f in audit.py identity.py provision.py site_server.py; do
     install -m 0644 "$STAGE/site/$f" "/opt/wxcollect/site/$f"
 done
 install -m 0755 "$STAGE/site/wxcollect_backup.py" /opt/wxcollect/site/wxcollect_backup.py
+printf '%s\n' "$REVISION" > /opt/wxcollect/source-revision
 
 # 2. Publish frontend release atomically
 REL_DIR="/var/www/wxcollect/releases/$STAMP"

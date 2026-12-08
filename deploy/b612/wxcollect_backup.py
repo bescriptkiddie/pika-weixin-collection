@@ -34,6 +34,7 @@ JSON_ALLOWLIST = (
     "crawl_policy.json",
     "crawl_schedule.json",
     "public_collection_schedule.json",
+    "external_sources.json",
 )
 MAX_JSON_BYTES = 128 * 1024 * 1024
 PUBLIC_ROOTS = (Path("/var/www"),)

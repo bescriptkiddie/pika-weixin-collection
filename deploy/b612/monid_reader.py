@@ -20,19 +20,48 @@ PROCESSING = {"PENDING", "QUEUED", "RUNNING", "PROCESSING", "STARTING", "CREATED
 MAX_RESPONSE_BYTES = 24 * 1024 * 1024
 ARTICLE_TIMEOUT = 110
 STATUS_TIMEOUT = 12
+ADMIN_ACCOUNT = "pika"
+ADMIN_MONID_KEY_PATH = Path("/etc/wxcollect/monid/api-key")
+
+
+def is_admin_workspace() -> bool:
+    return os.environ.get("WXCOLLECT_ACCOUNT", ADMIN_ACCOUNT).strip() == ADMIN_ACCOUNT
 
 
 def member_monid_key_path() -> Path:
     return Path.home() / ".config" / "wxcollect" / "monid.key"
 
 
+def system_monid_managed() -> bool:
+    if not is_admin_workspace():
+        return False
+    env_path = os.environ.get("WXCOLLECT_MONID_KEY_FILE", "").strip()
+    if env_path:
+        return Path(env_path).is_file()
+    return ADMIN_MONID_KEY_PATH.is_file()
+
+
+def missing_monid_key_reason(platform_label: str = "实时数据") -> str:
+    if not is_admin_workspace():
+        return (
+            f"当前账号未开通或未配置自有采集密钥，无法发起{platform_label}付费实时抓取（不会消耗站点公共额度）。"
+            "你仍可免费检索当前工作区已存内容与公开热榜，或在采集设置中填入你自己的采集密钥后再试。"
+        )
+    return f"当前工作区尚未配置可用的{platform_label}数据采集密钥"
+
+
 def _key():
     candidates = []
-    env_path = os.environ.get("WXCOLLECT_MONID_KEY_FILE")
-    if env_path:
-        candidates.append(Path(env_path))
+    if is_admin_workspace():
+        env_path = os.environ.get("WXCOLLECT_MONID_KEY_FILE")
+        if env_path:
+            candidates.append(Path(env_path))
+        else:
+            candidates.append(ADMIN_MONID_KEY_PATH)
+            candidates.append(member_monid_key_path())
     else:
-        candidates.append(Path("/etc/wxcollect/monid/api-key"))
+        # Strict multi-tenant isolation: external member workspaces must never read or probe
+        # admin/system Monid credentials (/etc/wxcollect/monid/api-key or WXCOLLECT_MONID_KEY_FILE).
         candidates.append(member_monid_key_path())
     for path in candidates:
         try:

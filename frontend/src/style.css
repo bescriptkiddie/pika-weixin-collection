@@ -902,6 +902,22 @@
   padding: 0.5rem;
 }
 
+/* 分组导航：组内紧凑，组之间留出呼吸空间。 */
+.app-sidebar-group .app-sidebar-link + .app-sidebar-link {
+  margin-top: 0.125rem;
+}
+
+.app-sidebar-group + .app-sidebar-group {
+  margin-top: 0.5rem;
+}
+
+/* 折叠态没有分组标题，用分隔线保留分组边界。 */
+.app-sidebar-shell.w-14 .app-sidebar-group + .app-sidebar-group {
+  margin-top: 0.375rem;
+  padding-top: 0.375rem;
+  border-top: 1px solid var(--color-border);
+}
+
 .app-sidebar-link {
   display: flex;
   height: 2.25rem;

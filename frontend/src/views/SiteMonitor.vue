@@ -91,7 +91,7 @@ onMounted(refresh)
           <button type="button" :aria-pressed="tab === 'activity'" @click="tab = 'activity'">监听日志</button>
           <button type="button" :aria-pressed="tab === 'subscriptions'" @click="tab = 'subscriptions'">当前监听</button>
         </div>
-        <router-link class="site-meta" to="/public-collection">公开原文采集记录</router-link>
+        <router-link class="site-meta" to="/collect/link">公开原文采集记录</router-link>
         <label v-if="viewer?.role === 'admin'">站内账号
           <select v-model="account"><option value="">全部账号</option><option v-for="user in users" :key="user.username" :value="user.username">{{ user.username }}</option></select>
         </label>

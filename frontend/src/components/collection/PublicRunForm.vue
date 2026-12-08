@@ -48,7 +48,7 @@ async function submit() {
     const run = await collectionRequest<PublicRun>('runs', {
       account: account.value.trim(), monid_budget_cents: budget.value,
     })
-    await router.push({ path: '/public-collection', query: { run: run.id } })
+    await router.push({ path: '/collect/link', query: { run: run.id } })
   } catch (e) {
     problem.value = e instanceof TypeError ? '未收到提交回执，请先查看采集记录。' : e instanceof Error ? e.message : '提交失败，请查看采集记录。'
   } finally { submitting.value = false }
@@ -60,9 +60,9 @@ async function submit() {
     <div v-if="compact" class="site-row">
       <h2>公开链接采集</h2>
       <div class="site-actions">
-        <router-link to="/public-collection?view=archive">已存正文库</router-link>
+        <router-link to="/collect/link?view=archive">已存正文库</router-link>
         <span>·</span>
-        <router-link to="/public-collection">采集记录</router-link>
+        <router-link to="/collect/link">采集记录</router-link>
       </div>
     </div>
     <form class="site-form" @submit.prevent="submit">

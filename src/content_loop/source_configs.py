@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 from .media_sources import extract_bilibili_bvid, extract_bilibili_mid, _fetch_bilibili_metadata, _session
 from .store import DATA_DIR, EXTERNAL_SOURCES_FILE, content_hash, read_json, safe_slug
+from .url_safety import UnsafeURLError, validate_public_http_url
 
 
 class SourceConfigError(RuntimeError):
@@ -159,13 +160,16 @@ def _podcast_source(
     tags: list[str] | None,
     enabled: bool,
 ) -> dict[str, Any]:
-    parsed = urlparse(url)
-    label = name.strip() or parsed.netloc or "播客 RSS"
+    try:
+        clean_url, host, _port = validate_public_http_url(url, resolve_dns=False)
+    except UnsafeURLError as exc:
+        raise SourceConfigError(str(exc)) from exc
+    label = name.strip() or host or "播客 RSS"
     return {
-        "id": f"podcast-{safe_slug(label, 'rss', 36).lower()}-{content_hash(url)[:8]}",
+        "id": f"podcast-{safe_slug(label, 'rss', 36).lower()}-{content_hash(clean_url)[:8]}",
         "type": "podcast_feed",
         "name": label,
-        "url": url,
+        "url": clean_url,
         "enabled": enabled,
         "human_reason": human_reason.strip() or "播客 RSS 进入统一内容池，需要全文时开启音频转写。",
         "options": {
@@ -190,13 +194,16 @@ def _rss_source(
     tags: list[str] | None,
     enabled: bool,
 ) -> dict[str, Any]:
-    parsed = urlparse(url)
-    label = name.strip() or parsed.netloc or "文章 RSS"
+    try:
+        clean_url, host, _port = validate_public_http_url(url, resolve_dns=False)
+    except UnsafeURLError as exc:
+        raise SourceConfigError(str(exc)) from exc
+    label = name.strip() or host or "文章 RSS"
     return {
-        "id": f"rss-{safe_slug(label, 'rss', 36).lower()}-{content_hash(url)[:8]}",
+        "id": f"rss-{safe_slug(label, 'rss', 36).lower()}-{content_hash(clean_url)[:8]}",
         "type": "rss_feed",
         "name": label,
-        "url": url,
+        "url": clean_url,
         "enabled": enabled,
         "human_reason": human_reason.strip() or "公众号 RSS 全文进入统一内容池，作为采集器限流期间的增量来源。",
         "options": {

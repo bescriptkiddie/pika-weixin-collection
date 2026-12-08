@@ -32,8 +32,8 @@ const decisionOptions = computed(() => Array.from(new Set(contentItemsStore.item
 const aiCategoryOptions = computed(() => Array.from(new Set(contentItemsStore.items.map((item) => item.ai_category || '').filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')))
 const tagOptions = computed(() => Array.from(new Set(contentItemsStore.items.flatMap((item) => item.tags || []))).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')))
 const filteredItems = computed(() => contentItemsStore.items.filter((item) => matchesFilters(item)))
-const pageTitle = computed(() => filters.sourceType === 'wechat_article' ? '公众号视图' : '统一内容池')
-const pageSubtitle = computed(() => filters.sourceType === 'wechat_article' ? '公众号内容已降级为内容池里的一个来源筛选视图。' : '首页直接读取 /api/content-loop/items，按来源、标签、AI 状态和人工决策统一筛选。')
+const pageTitle = computed(() => filters.sourceType === 'wechat_article' ? '公众号素材' : '素材内容池')
+const pageSubtitle = computed(() => filters.sourceType === 'wechat_article' ? '集中浏览与筛选已收录的全部公众号文章。' : '汇总公众号、B站、播客、GitHub 与 RSS 等多渠道内容，支持按来源、标签、分类与筛选状态快速查找。')
 
 watch(() => props.selectedSourceType, (value) => {
   if (value !== filters.sourceType) filters.sourceType = value || ''
@@ -122,7 +122,7 @@ async function submitFeedback(item: ContentLoopItem, humanDecision: string, sugg
           </button>
           <RouterLink to="/loop" class="pool-btn pool-btn--accent">
             <Wrench class="h-4 w-4" />
-            进入闭环台
+            进入内容工作台
           </RouterLink>
         </div>
       </section>

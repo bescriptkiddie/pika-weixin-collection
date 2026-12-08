@@ -42,10 +42,10 @@ const focusedProjectionFilterMode = ref<'all' | 'ready' | 'blocked' | 'pending' 
 const focusedReviewPacketIds = ref<string[]>([])
 const followUpEnabledPacketIds = ref<string[]>([])
 const stages = [
-  { key: 'collect', index: '01', name: '人定信息源', status: '已有基础' },
-  { key: 'pool', index: '02', name: '标准内容池', status: '已落盘' },
-  { key: 'knowledge', index: '03', name: '知识候选', status: '已接 execution' },
-  { key: 'generation', index: '04', name: '生成链路', status: '后端已接' },
+  { key: 'collect', index: '01', name: '选定信息源', status: '汇集多渠道来源' },
+  { key: 'pool', index: '02', name: '素材内容池', status: '去重归档与打标' },
+  { key: 'knowledge', index: '03', name: '知识提炼', status: '整理观点与主题' },
+  { key: 'generation', index: '04', name: '选题与草稿', status: '生成提纲与初稿' },
 ]
 
 const activeStageKey = ref(stages[0]!.key)
@@ -65,7 +65,7 @@ const lastReviewResolutionEntries = computed(() => {
 })
 const primaryLastReviewResolution = computed(() => lastReviewResolutionEntries.value[lastReviewResolutionEntries.value.length - 1] ?? null)
 const hasBatchReviewResolution = computed(() => lastReviewResolutionEntries.value.length > 1)
-const reviewResultTitle = computed(() => hasBatchReviewResolution.value ? '最近一批人工闸门处理' : '最近一次人工闸门处理')
+const reviewResultTitle = computed(() => hasBatchReviewResolution.value ? '最近一批人工确认处理' : '最近一次人工确认处理')
 const reviewResultChip = computed(() => hasBatchReviewResolution.value ? `${lastReviewResolutionEntries.value.length} 项` : (primaryLastReviewResolution.value?.packet_id || ''))
 const lastKnowledgeApplyResult = computed(() => contentItemsStore.lastKnowledgeApplyResult)
 const lastKnowledgeApplyRun = computed(() => lastKnowledgeApplyResult.value?.run ?? null)
@@ -2129,16 +2129,16 @@ onMounted(async () => {
         <div class="min-w-0">
           <div class="flex items-center gap-3">
             <span class="content-loop-mark"><Workflow class="h-5 w-5" /></span>
-            <p class="content-loop-kicker">内容闭环</p>
+            <p class="content-loop-kicker">内容工作台</p>
           </div>
-          <h1>人机共创内容生成闭环</h1>
-          <p>把内容池、知识候选、写作提纲、草稿、GEO 统一到一个执行工作台里。</p>
+          <h1>多源素材提炼与创作工作台</h1>
+          <p>从多渠道素材筛选、核心观点提炼到写作提纲与初稿，按步骤协同推进并保留人工把关。</p>
         </div>
         <div class="content-loop-actions">
           <button type="button" class="loop-btn loop-btn--ghost" :disabled="loading" @click="loadAll"><RefreshCw class="h-4 w-4" :class="loading ? 'animate-spin' : ''" />刷新</button>
           <button type="button" class="loop-btn" :disabled="syncing" @click="syncWechatPool"><Loader2 v-if="syncing" class="h-4 w-4 animate-spin" /><Database v-else class="h-4 w-4" />同步公众号</button>
           <button type="button" class="loop-btn loop-btn--accent" :disabled="syncingExternal" @click="syncExternalSources"><Loader2 v-if="syncingExternal" class="h-4 w-4 animate-spin" /><GitBranch v-else class="h-4 w-4" />同步外部信源</button>
-          <button type="button" class="loop-btn loop-btn--tag" :disabled="projecting" @click="rebuildFeedbackProjection"><Loader2 v-if="projecting" class="h-4 w-4 animate-spin" /><MessageSquareText v-else class="h-4 w-4" />重建反馈投影</button>
+          <button type="button" class="loop-btn loop-btn--tag" :disabled="projecting" @click="rebuildFeedbackProjection"><Loader2 v-if="projecting" class="h-4 w-4 animate-spin" /><MessageSquareText v-else class="h-4 w-4" />刷新偏好排序</button>
           <button type="button" class="loop-btn loop-btn--ai" :disabled="aiEnriching || (hasActiveFilter && !hasScopedItems)" @click="runAIEnrichment"><Loader2 v-if="aiEnriching" class="h-4 w-4 animate-spin" /><Bot v-else class="h-4 w-4" />AI 分类总结</button>
         </div>
       </header>
@@ -2191,7 +2191,7 @@ onMounted(async () => {
       </section>
 
       <section id="human-gate-queue" v-if="openReviewPackets.length" class="loop-panel">
-        <div class="panel-head"><div><p class="panel-label">人工闸门</p><h2>待人工确认</h2></div><div class="item-actions"><span class="file-chip">{{ visibleReviewPackets.length }} / {{ openReviewPackets.length }} 项</span><button v-if="canResolveVisibleReviewPackets && visibleReviewPackets.length > 1" type="button" class="decision-btn decision-btn--keep" @click="approveVisibleReviewPackets()">当前列表全部批准</button><button v-if="canResolveVisibleReviewPackets && visibleReviewPackets.length > 1" type="button" class="decision-btn decision-btn--reject" @click="rejectVisibleReviewPackets()">当前列表全部拒绝</button><button v-if="visibleFollowUpPackets.length > 1" type="button" class="tag-filter-btn" @click="toggleVisiblePacketFollowUp()">{{ allVisibleFollowUpEnabled ? '当前列表关闭续跑' : someVisibleFollowUpEnabled ? '当前列表补齐续跑' : '当前列表开启续跑' }}</button><button v-if="focusedReviewPacketIds.length" type="button" class="tag-filter-btn" @click="clearFocusedHumanGate">查看全部</button></div></div>
+        <div class="panel-head"><div><p class="panel-label">待办审核</p><h2>待人工确认</h2></div><div class="item-actions"><span class="file-chip">{{ visibleReviewPackets.length }} / {{ openReviewPackets.length }} 项</span><button v-if="canResolveVisibleReviewPackets && visibleReviewPackets.length > 1" type="button" class="decision-btn decision-btn--keep" @click="approveVisibleReviewPackets()">当前列表全部批准</button><button v-if="canResolveVisibleReviewPackets && visibleReviewPackets.length > 1" type="button" class="decision-btn decision-btn--reject" @click="rejectVisibleReviewPackets()">当前列表全部拒绝</button><button v-if="visibleFollowUpPackets.length > 1" type="button" class="tag-filter-btn" @click="toggleVisiblePacketFollowUp()">{{ allVisibleFollowUpEnabled ? '当前列表关闭续跑' : someVisibleFollowUpEnabled ? '当前列表补齐续跑' : '当前列表开启续跑' }}</button><button v-if="focusedReviewPacketIds.length" type="button" class="tag-filter-btn" @click="clearFocusedHumanGate">查看全部</button></div></div>
         <div class="item-list">
           <article v-for="packet in visibleReviewPackets" :id="`review-packet-${packet.packet_id}`" :key="packet.packet_id" class="content-item" :class="highlightedReviewPacketId === packet.packet_id ? 'content-item--highlighted' : ''">
             <div class="min-w-0"><div class="item-meta"><span>{{ reviewKindLabel(packet.kind) }}</span><span>{{ executionStatusLabel(packet.status) }}</span><span>{{ executionIntentLabel(packet.run_intent) }}</span><span v-if="packet.preview?.label">{{ packet.preview.label }}</span></div><h3>{{ packet.reason }}</h3><p>{{ packet.preview?.summary || packet.run_summary || packet.suggested_action || '等待人工判断后继续执行。' }}</p><p v-if="packet.preview?.items?.length" class="muted">{{ packet.preview.items.join(' · ') }}</p><p v-if="typeof packet.preview?.details?.candidates === 'number' || typeof packet.preview?.details?.synthesis === 'number'" class="muted">候选 {{ Number(packet.preview?.details?.candidates || 0) }} 条 · 主题 {{ Number(packet.preview?.details?.synthesis || 0) }} 条</p><p v-if="typeof packet.preview?.details?.created === 'number' || typeof packet.preview?.details?.total_candidates === 'number'" class="muted">已创建 {{ Number(packet.preview?.details?.created || 0) }} 条 · 候选总数 {{ Number(packet.preview?.details?.total_candidates || 0) }} 条</p><p v-if="packet.preview?.details?.topic" class="muted">主题：{{ String(packet.preview.details.topic || '') }}</p><p v-if="typeof packet.preview?.details?.qa_count === 'number' || typeof packet.preview?.details?.faq_count === 'number'" class="muted">QA {{ Number(packet.preview?.details?.qa_count || 0) }} 条 · FAQ {{ Number(packet.preview?.details?.faq_count || 0) }} 条</p><p v-if="packet.preview?.details?.summary" class="muted">{{ String(packet.preview.details.summary || '') }}</p><p v-if="previewTraceSummary(packet.preview?.details as Record<string, unknown> | undefined)" class="muted">{{ previewTraceSummary(packet.preview?.details as Record<string, unknown> | undefined) }}</p></div>
@@ -2204,7 +2204,7 @@ onMounted(async () => {
         <aside class="loop-panel loop-rail">
           <p class="panel-label">工作目标</p>
           <p class="north-star">人决定方向，AI 交付候选，人和 AI 一起调优。</p>
-          <p class="muted">当前已把反馈投影、审批包、知识候选、写作提纲、草稿、GEO 后端链路接起来，并开始把结果列表接入前端。</p>
+          <p class="muted">根据你日常的采纳、改写与忽略记录，自动调整后续素材优先级与创作建议。</p>
           <div class="stage-list">
             <button v-for="stage in stages" :key="stage.key" type="button" class="stage-btn" :class="activeStageKey === stage.key ? 'stage-btn--active' : ''" @click="activeStageKey = stage.key">
               <span class="stage-index">{{ stage.index }}</span>
@@ -2215,7 +2215,7 @@ onMounted(async () => {
 
         <section class="grid min-w-0 gap-5">
           <section class="loop-panel">
-            <div class="panel-head"><div><p class="panel-label">反馈投影</p><h2>反馈策略投影</h2></div><span class="file-chip">{{ overview?.feedback_projection_file || 'data/feedback_projection.jsonl' }}</span></div>
+            <div class="panel-head"><div><p class="panel-label">偏好学习</p><h2>筛选偏好规则</h2></div><span class="file-chip">{{ feedbackProjection?.rows ?? 0 }} 条规则</span></div>
             <div class="mini-breakdown">
               <span>规则数 · {{ feedbackProjection?.rows ?? 0 }}</span>
               <span>标签 · {{ feedbackProjection?.scope_counts.tag ?? 0 }}</span>

@@ -74,8 +74,8 @@ onMounted(async () => {
             </span>
             <p class="sources-kicker">Sources</p>
           </div>
-          <h1>统一信源视图</h1>
-          <p>公众号注册表和外部源配置已经收敛到同一读模型，新增、停用、删除仍保持原路径。</p>
+          <h1>信源管理</h1>
+          <p>集中查看并同步当前已配置的公众号、B站、播客、GitHub 与 RSS 等全部内容来源。</p>
         </div>
         <button type="button" class="sources-btn" :disabled="sourcesStore.loading" @click="sourcesStore.loadSources()">
           <RefreshCw class="h-4 w-4" :class="sourcesStore.loading ? 'animate-spin' : ''" />
@@ -112,10 +112,10 @@ onMounted(async () => {
       <section class="sources-panel">
         <div class="panel-head">
           <div>
-            <p class="panel-label">Registry</p>
+            <p class="panel-label">Sources</p>
             <h2>当前信源</h2>
           </div>
-          <span class="file-chip">{{ sourcesStore.payload?.external_config_path || 'data/external_sources.json' }}</span>
+          <span class="file-chip">共 {{ sourcesStore.payload?.counts.total ?? 0 }} 个来源</span>
         </div>
 
         <div v-if="sourcesStore.loading && !sourcesStore.payload" class="empty-state">
@@ -150,10 +150,10 @@ onMounted(async () => {
                     同步
                   </button>
                   <RouterLink v-if="source.type !== 'wechat_account'" to="/loop" class="source-link">
-                    去闭环台
+                    去内容工作台
                   </RouterLink>
-                  <RouterLink v-else to="/config" class="source-link">
-                    去配置页
+                  <RouterLink v-else to="/settings" class="source-link">
+                    去设置页
                   </RouterLink>
                   <span class="source-state" :class="source.enabled ? 'source-state--on' : ''">
                     {{ source.enabled ? '启用' : '停用' }}

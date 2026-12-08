@@ -21,9 +21,11 @@ from .store import (
     write_jsonl,
 )
 from .media_sources import sync_bilibili_space_source, sync_bilibili_video_source, sync_podcast_feed_source, sync_rss_feed_source
+from .url_safety import MAX_TEXT_RESPONSE_BYTES, UnsafeURLError, safe_http_get_bytes
 
 DEFAULT_EXPORT_ROOT = DATA_DIR / "llm_wiki" / "wechat_oa"
 RAW_GITHUB_ROOT = Path("raw") / "sources" / "github"
+_GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 
 
 class ExternalSourceImportError(RuntimeError):
@@ -31,18 +33,32 @@ class ExternalSourceImportError(RuntimeError):
 
 
 def parse_github_repo_url(url: str) -> tuple[str, str]:
-    parsed = urlparse(url)
-    if parsed.netloc.lower() not in {"github.com", "www.github.com"}:
+    clean = str(url or "").strip()
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
+        raise ExternalSourceImportError(f"不是有效的公开 GitHub 仓库 URL：{url}")
+    if (parsed.hostname or "").lower() not in {"github.com", "www.github.com"}:
         raise ExternalSourceImportError(f"不是 GitHub 仓库 URL：{url}")
+    if parsed.port not in (None, 80, 443):
+        raise ExternalSourceImportError(f"不支持非标准端口的 GitHub URL：{url}")
     parts = [part for part in parsed.path.strip("/").split("/") if part]
     if len(parts) < 2:
         raise ExternalSourceImportError(f"无法解析 GitHub owner/repo：{url}")
+    owner = parts[0]
     repo = parts[1].removesuffix(".git")
-    return parts[0], repo
+    if (
+        not _GITHUB_SEGMENT_RE.fullmatch(owner)
+        or not _GITHUB_SEGMENT_RE.fullmatch(repo)
+        or owner in {".", ".."}
+        or repo in {".", ".."}
+    ):
+        raise ExternalSourceImportError(f"GitHub owner/repo 格式无效：{url}")
+    return owner, repo
 
 
 def _github_session() -> requests.Session:
     session = requests.Session()
+    session.trust_env = False
     session.headers.update(
         {
             "Accept": "application/vnd.github+json",
@@ -56,17 +72,34 @@ def _github_session() -> requests.Session:
 
 
 def _get_json(session: requests.Session, url: str, params: dict[str, Any] | None = None) -> Any:
-    response = session.get(url, params=params, timeout=20)
-    if response.status_code == 404:
-        raise FileNotFoundError(url)
-    response.raise_for_status()
-    return response.json()
+    try:
+        body, _response = safe_http_get_bytes(
+            session,
+            url,
+            params=params,
+            timeout=20.0,
+            max_bytes=MAX_TEXT_RESPONSE_BYTES,
+        )
+    except requests.HTTPError as exc:
+        if getattr(exc.response, "status_code", None) == 404:
+            raise FileNotFoundError(url) from exc
+        raise
+    except UnsafeURLError as exc:
+        raise ExternalSourceImportError(f"不安全的 GitHub 资源链接：{exc}") from exc
+    return json.loads(body.decode("utf-8-sig"))
 
 
 def _get_text(session: requests.Session, url: str) -> str:
-    response = session.get(url, timeout=20)
-    response.raise_for_status()
-    return response.text
+    try:
+        body, _response = safe_http_get_bytes(
+            session,
+            url,
+            timeout=20.0,
+            max_bytes=MAX_TEXT_RESPONSE_BYTES,
+        )
+    except UnsafeURLError as exc:
+        raise ExternalSourceImportError(f"不安全的 GitHub 文本链接：{exc}") from exc
+    return body.decode("utf-8-sig", errors="replace")
 
 
 def _frontmatter_value(value: Any) -> str:

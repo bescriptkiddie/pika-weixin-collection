@@ -137,7 +137,7 @@ class McpServerTest(unittest.TestCase):
         self.assertIn("POST", get_res.headers.get("Allow", ""))
         self.assertEqual(self.client.delete("/mcp").status_code, 204)
 
-        # tools/list exposes all 10 MP + Channels tools
+        # tools/list exposes all MP + Channels + external-source + Xiaohongshu tools
         tools_res = self.rpc("tools/list").json()["result"]["tools"]
         names = [t["name"] for t in tools_res]
         self.assertEqual(
@@ -153,8 +153,109 @@ class McpServerTest(unittest.TestCase):
                 "collect_channels_account",
                 "search_channels_videos",
                 "get_channels_video_detail",
+                "list_external_sources",
+                "collect_external_source",
+                "sync_external_sources",
+                "list_xhs_notes",
+                "collect_xhs_creator",
+                "search_xhs_notes",
+                "get_xhs_note_detail",
+                "get_xhs_hot_trends",
             ],
         )
+
+    def test_external_source_tools_register_and_collect(self):
+        """外部信源三件套：空工作区列举、按链接登记、重复链接更新而非新增。"""
+        tmp_sources = self.data_dir / "external_sources.json"
+        with patch("src.content_loop.store.EXTERNAL_SOURCES_FILE", tmp_sources), \
+             patch("src.content_loop.source_configs.EXTERNAL_SOURCES_FILE", tmp_sources):
+            # 1) 空工作区
+            empty = self.rpc("tools/call", {"name": "list_external_sources", "arguments": {}}).json()["result"]
+            self.assertFalse(empty["isError"])
+            self.assertEqual(empty["structuredContent"]["total"], 0)
+
+            # 2) 播客 RSS：自动识别类型，仅登记不联网
+            rss = self.rpc("tools/call", {
+                "name": "collect_external_source",
+                "arguments": {"url": "https://feeds.example.com/podcast.xml", "sync_now": False},
+            }).json()["result"]
+            self.assertFalse(rss["isError"])
+            sc = rss["structuredContent"]
+            self.assertTrue(sc["created"])
+            self.assertEqual(sc["source"]["type"], "podcast_feed")
+            self.assertEqual(sc["source"]["type_label"], "播客 RSS")
+            self.assertFalse(sc["synced"])
+            self.assertEqual(sc["items_synced"], 0)
+
+            # 3) GitHub 仓库：走自建配置路径
+            gh = self.rpc("tools/call", {
+                "name": "collect_external_source",
+                "arguments": {"url": "https://github.com/Thysrael/Horizon", "sync_now": False},
+            }).json()["result"]
+            self.assertFalse(gh["isError"])
+            self.assertEqual(gh["structuredContent"]["source"]["type"], "github_repo")
+            self.assertEqual(gh["structuredContent"]["source"]["id"], "github-thysrael-horizon")
+
+            # 4) 列举应看到两个信源
+            listed = self.rpc("tools/call", {"name": "list_external_sources", "arguments": {}}).json()["result"]
+            self.assertEqual(listed["structuredContent"]["total"], 2)
+
+            # 5) 同一链接再次提交：更新而非新增
+            again = self.rpc("tools/call", {
+                "name": "collect_external_source",
+                "arguments": {"url": "https://github.com/Thysrael/Horizon", "name": "Horizon 项目", "sync_now": False},
+            }).json()["result"]
+            self.assertFalse(again["structuredContent"]["created"])
+            self.assertEqual(again["structuredContent"]["source"]["name"], "Horizon 项目")
+            final = self.rpc("tools/call", {"name": "list_external_sources", "arguments": {}}).json()["result"]
+            self.assertEqual(final["structuredContent"]["total"], 2)
+
+    def test_external_source_rejects_unknown_link_and_bad_args(self):
+        tmp_sources = self.data_dir / "external_sources.json"
+        with patch("src.content_loop.store.EXTERNAL_SOURCES_FILE", tmp_sources), \
+             patch("src.content_loop.source_configs.EXTERNAL_SOURCES_FILE", tmp_sources):
+            # 无法识别的链接应给出可操作的错误，而不是抛异常
+            bad = self.rpc("tools/call", {
+                "name": "collect_external_source",
+                "arguments": {"url": "https://example.com/not-a-feed"},
+            }).json()["result"]
+            self.assertTrue(bad["isError"])
+            self.assertIn("source_type", bad["content"][0]["text"])
+
+            # 未知参数应被拒绝
+            unknown = self.rpc("tools/call", {
+                "name": "collect_external_source",
+                "arguments": {"url": "https://feeds.example.com/a.xml", "bogus": 1},
+            }).json()
+            self.assertIn("error", unknown)
+
+            # 同步不存在的信源 ID 应报错并列出已知 ID
+            missing = self.rpc("tools/call", {
+                "name": "sync_external_sources",
+                "arguments": {"source_id": "nope"},
+            }).json()["result"]
+            self.assertTrue(missing["isError"])
+            self.assertEqual(missing["structuredContent"]["known_ids"], [])
+
+    def test_sync_external_sources_reports_counts(self):
+        tmp_sources = self.data_dir / "external_sources.json"
+        with patch("src.content_loop.store.EXTERNAL_SOURCES_FILE", tmp_sources), \
+             patch("src.content_loop.source_configs.EXTERNAL_SOURCES_FILE", tmp_sources):
+            self.rpc("tools/call", {
+                "name": "collect_external_source",
+                "arguments": {"url": "https://feeds.example.com/podcast.xml", "sync_now": False},
+            })
+            fake = {
+                "sources_selected": 1, "sources_synced": 1, "sources_skipped": 0,
+                "items_synced": 3, "errors": [], "source_results": [{"id": "x"}],
+            }
+            with patch("src.content_loop.sync_external_sources", return_value=fake), \
+                 patch("mcp_server._synced_items_preview", return_value=[{"title": "条目"}]):
+                res = self.rpc("tools/call", {"name": "sync_external_sources", "arguments": {}}).json()["result"]
+            self.assertFalse(res["isError"])
+            self.assertEqual(res["structuredContent"]["items_synced"], 3)
+            self.assertEqual(res["structuredContent"]["sources_synced"], 1)
+            self.assertEqual(len(res["structuredContent"]["items"]), 1)
 
     def test_fetch_url_search_get_and_list_accounts_across_both_stores(self):
         target_url = "https://mp.weixin.qq.com/s/TestPublicArticle99"
@@ -292,6 +393,92 @@ class McpServerTest(unittest.TestCase):
                 # Admin-only route remains blocked for member worker
                 blocked = member_client.post("/api/wiki/export-sources")
                 self.assertEqual(blocked.status_code, 403)
+
+    def test_xhs_mcp_tools_ssrf_block_and_multitenant_paid_isolation(self):
+        # 1) MCP collect_external_source blocks loopback/private RSS URLs before saving or fetching
+        tmp_sources = self.data_dir / "external_sources.json"
+        with patch("src.content_loop.store.EXTERNAL_SOURCES_FILE", tmp_sources), \
+             patch("src.content_loop.source_configs.EXTERNAL_SOURCES_FILE", tmp_sources):
+            for ssrf_url in (
+                "http://127.0.0.1:43138/api/accounts",
+                "http://[::ffff:127.0.0.1]:43140/internal/authorize-mcp",
+                "http://localhost/feed.xml",
+            ):
+                blocked_rss = self.rpc("tools/call", {
+                    "name": "collect_external_source",
+                    "arguments": {"url": ssrf_url, "source_type": "rss_feed", "sync_now": False},
+                }).json()["result"]
+                self.assertTrue(blocked_rss["isError"])
+            self.assertFalse(tmp_sources.exists())
+
+        # 2) Xiaohongshu 5 MCP tools contract round-trip (0 live billable calls)
+        sample_nid = "697c0eee000000000a03c308"
+        fake_creator_res = {
+            "ok": True,
+            "creator": {"user_id": "61b46d790000000010008153", "nickname": "Alina霖子", "red_id": "alinalinzi", "signature": "", "avatar_url": ""},
+            "provider": "everyinfra",
+            "fetched_count": 1,
+            "cost_cents": 0.5556,
+            "items": [{"note_id": sample_nid, "title": "一人公司复盘", "nickname": "Alina霖子", "like_count": 120, "collect_count": 88, "image_count": 3}],
+        }
+        with patch("xhs_media.collect_xhs_creator", return_value=fake_creator_res):
+            c_out = self.rpc("tools/call", {"name": "collect_xhs_creator", "arguments": {"creator": "Alina霖子"}}).json()["result"]
+            self.assertFalse(c_out["isError"])
+            self.assertEqual(c_out["structuredContent"]["fetched_count"], 1)
+
+        with patch("xhs_media.search_xhs_by_keyword", return_value={"ok": True, "keyword": "AI", "provider": "everyinfra", "fetched_count": 1, "cost_cents": 0.5556, "items": fake_creator_res["items"]}):
+            s_out = self.rpc("tools/call", {"name": "search_xhs_notes", "arguments": {"keyword": "AI", "sort": "hot"}}).json()["result"]
+            self.assertFalse(s_out["isError"])
+            self.assertEqual(s_out["structuredContent"]["provider"], "everyinfra")
+
+        with patch("xhs_media.fetch_xhs_note_detail", return_value={
+            "ok": True,
+            "cached": False,
+            "provider": "tikhub",
+            "cost_cents": 1.0,
+            "note": {"note_id": sample_nid, "title": "一人公司复盘", "nickname": "Alina霖子", "content": "全文内容", "like_count": 120, "collect_count": 88, "image_count": 3, "images": [], "comments": []},
+        }):
+            d_out = self.rpc("tools/call", {
+                "name": "get_xhs_note_detail",
+                "arguments": {"share_text": "复制 http://xhslink.com/o/8GqargIxrko 打开小红书"},
+            }).json()["result"]
+            self.assertFalse(d_out["isError"])
+            self.assertEqual(d_out["structuredContent"]["provider"], "tikhub")
+
+        l_out = self.rpc("tools/call", {"name": "list_xhs_notes", "arguments": {}}).json()["result"]
+        self.assertFalse(l_out["isError"])
+        self.assertEqual(l_out["structuredContent"]["total"], 0)
+
+        with patch("xhs_media.fetch_xhs_hot_trends", return_value={
+            "ok": True,
+            "title": "第三方小红书热搜快照（非官方榜单）",
+            "status": "complete",
+            "cached": False,
+            "stale_cache": False,
+            "cost_cents": 0.0,
+            "count": 1,
+            "items": [{"rank": 1, "topic": "AI工作流", "heat_raw": "900万", "topic_url": "https://www.xiaohongshu.com/search_result?keyword=AI"}],
+            "warnings": [],
+        }):
+            h_out = self.rpc("tools/call", {"name": "get_xhs_hot_trends", "arguments": {"limit": 10}}).json()["result"]
+            self.assertFalse(h_out["isError"])
+            self.assertEqual(h_out["structuredContent"]["count"], 1)
+
+        # 3) External non-admin tenant calling paid XHS MCP tool gets clear refusal without touching admin Monid key
+        import monid_reader
+
+        with tempfile.TemporaryDirectory() as secret_dir, tempfile.TemporaryDirectory() as member_home:
+            admin_key = Path(secret_dir) / "admin.key"
+            admin_key.write_text("sk_admin_do_not_touch\n", encoding="ascii")
+            with (
+                patch.object(monid_reader, "ADMIN_MONID_KEY_PATH", admin_key),
+                patch.dict(os.environ, {"WXCOLLECT_ACCOUNT": "member_ext_99", "WXCOLLECT_MONID_KEY_FILE": str(admin_key), "HOME": member_home}),
+                patch.object(monid_reader, "_request") as net_spy,
+            ):
+                denied = self.rpc("tools/call", {"name": "search_xhs_notes", "arguments": {"keyword": "一人公司"}}).json()["result"]
+                self.assertTrue(denied["isError"])
+                self.assertIn("不会消耗站点公共额度", denied["content"][0]["text"])
+                net_spy.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -654,10 +654,18 @@ def _download_cover(article_id: str, cover_url: str) -> None:
         import io
         import requests
         from PIL import Image
+        from src.content_loop.url_safety import safe_http_get_bytes
 
-        resp = requests.get(cover_url, timeout=15, headers=_DOWNLOAD_HEADERS)
-        resp.raise_for_status()
-        img = Image.open(io.BytesIO(resp.content))
+        with requests.Session() as cover_session:
+            cover_session.trust_env = False
+            cover_bytes, _ = safe_http_get_bytes(
+                cover_session,
+                cover_url,
+                headers=_DOWNLOAD_HEADERS,
+                timeout=15.0,
+                max_bytes=5 * 1024 * 1024,
+            )
+        img = Image.open(io.BytesIO(cover_bytes))
         # JPEG 不支持透明通道，先转为 RGB
         if img.mode in ("RGBA", "P"):
             img = img.convert("RGB")

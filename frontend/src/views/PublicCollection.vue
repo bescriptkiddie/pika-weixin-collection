@@ -126,14 +126,14 @@ const checkedSources = computed(() => Object.entries(detail.value?.source_status
   .map(([name, state]) => `${name === 'GitHub' ? '公开目录' : name} ${searchLabels[state] || state}`))
 
 function runLocation(id: string, targetArticleId?: string) {
-  return { path: '/public-collection', query: targetArticleId ? { run: id, article: targetArticleId } : { run: id } }
+  return { path: '/collect/link', query: targetArticleId ? { run: id, article: targetArticleId } : { run: id } }
 }
 
 function archiveLocation(targetArticleId?: string, acct?: string) {
   const query: Record<string, string> = { view: 'archive' }
   if (targetArticleId) query.article = targetArticleId
   if (acct) query.account = acct
-  return { path: '/public-collection', query }
+  return { path: '/collect/link', query }
 }
 
 const backLocation = computed(() => {
@@ -147,7 +147,7 @@ function switchMode(mode: 'runs' | 'archive') {
   if (mode === 'archive') {
     void router.push(archiveLocation())
   } else {
-    void router.push(runs.value.length ? runLocation(runs.value[0]!.id) : { path: '/public-collection' })
+    void router.push(runs.value.length ? runLocation(runs.value[0]!.id) : { path: '/collect/link' })
   }
 }
 

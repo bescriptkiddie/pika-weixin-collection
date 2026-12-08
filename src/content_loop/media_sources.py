@@ -22,6 +22,14 @@ from .store import (
     safe_slug,
     summary_from_text,
 )
+from .url_safety import (
+    MAX_AUDIO_RESPONSE_BYTES,
+    MAX_TEXT_RESPONSE_BYTES,
+    UnsafeURLError,
+    safe_http_download,
+    safe_http_get_bytes,
+    validate_public_http_url,
+)
 
 MEDIA_CACHE_DIR = DATA_DIR / "media_cache"
 DEFAULT_EXPORT_ROOT = DATA_DIR / "llm_wiki" / "wechat_oa"
@@ -67,19 +75,63 @@ def _session() -> requests.Session:
     return session
 
 
+def _decode_http_text(body: bytes, response: Any) -> str:
+    content_type = ""
+    if hasattr(response, "headers") and response.headers is not None:
+        content_type = str(response.headers.get("Content-Type") or response.headers.get("content-type") or "")
+    charset_match = re.search(r"charset=([A-Za-z0-9._-]+)", content_type, re.IGNORECASE)
+    if not charset_match:
+        prolog_match = re.search(br'<\?xml[^>]{0,160}encoding=["\']([A-Za-z0-9._-]+)["\']', body[:200], re.IGNORECASE)
+        if prolog_match:
+            try:
+                charset_name = prolog_match.group(1).decode("ascii")
+            except UnicodeError:
+                charset_name = ""
+        else:
+            charset_name = ""
+    else:
+        charset_name = charset_match.group(1)
+
+    if charset_name:
+        try:
+            return body.decode(charset_name)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    try:
+        return body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return body.decode("utf-8", errors="replace")
+
+
 def _get_json(session: requests.Session, url: str, *, headers: dict[str, str] | None = None) -> Any:
-    response = session.get(url, headers=headers, timeout=30)
-    response.raise_for_status()
-    payload = response.json()
+    try:
+        body, _response = safe_http_get_bytes(
+            session,
+            url,
+            headers=headers,
+            timeout=30.0,
+            max_bytes=MAX_TEXT_RESPONSE_BYTES,
+        )
+    except UnsafeURLError as exc:
+        raise MediaSourceImportError(f"不安全的外部链接：{exc}") from exc
+    payload = json.loads(body.decode("utf-8-sig"))
     if isinstance(payload, dict) and payload.get("code") not in (0, None):
         raise MediaSourceImportError(f"B 站 API 返回错误：{payload.get('message') or payload.get('code')}")
     return payload
 
 
 def _get_text(session: requests.Session, url: str, *, headers: dict[str, str] | None = None) -> str:
-    response = session.get(url, headers=headers, timeout=30)
-    response.raise_for_status()
-    return response.text
+    try:
+        body, response = safe_http_get_bytes(
+            session,
+            url,
+            headers=headers,
+            timeout=30.0,
+            max_bytes=MAX_TEXT_RESPONSE_BYTES,
+        )
+    except UnsafeURLError as exc:
+        raise MediaSourceImportError(f"不安全的外部链接：{exc}") from exc
+    return _decode_http_text(body, response)
 
 
 def _bilibili_cookie_header() -> str:
@@ -142,17 +194,17 @@ def _download_file(
     *,
     headers: dict[str, str] | None = None,
 ) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    request_headers = {"Accept": "*/*", **(headers or {})}
-    with session.get(url, headers=request_headers, timeout=120, stream=True) as response:
-        response.raise_for_status()
-        with tempfile.NamedTemporaryFile(delete=False, dir=str(dest.parent), suffix=".part") as tmp:
-            tmp_path = Path(tmp.name)
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    tmp.write(chunk)
-    tmp_path.replace(dest)
-    return dest
+    try:
+        return safe_http_download(
+            session,
+            url,
+            dest,
+            headers=headers,
+            timeout=120.0,
+            max_bytes=MAX_AUDIO_RESPONSE_BYTES,
+        )
+    except UnsafeURLError as exc:
+        raise MediaSourceImportError(f"不安全的媒体下载链接：{exc}") from exc
 
 
 def _audio_extension(url: str, fallback: str = ".audio") -> str:
@@ -233,12 +285,20 @@ def _post_chat_completion(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
-    response = requests.post(
-        url,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=payload,
-        timeout=180,
-    )
+    try:
+        clean_url, _host, _port = validate_public_http_url(url, resolve_dns=True)
+    except UnsafeURLError as exc:
+        raise MediaSourceImportError(f"不安全的 ASR 接口地址：{exc}") from exc
+    with _session() as session:
+        response = session.post(
+            clean_url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=180,
+            allow_redirects=False,
+        )
+    if 300 <= response.status_code < 400:
+        raise MediaSourceImportError(f"小米 Omni ASR 接口不允许重定向（HTTP {response.status_code}）")
     if response.status_code >= 400:
         raise MediaSourceImportError(f"小米 Omni ASR 请求失败：HTTP {response.status_code} {response.text[:500]}")
     data = response.json()

@@ -34,23 +34,32 @@ const problem = ref('')
 const copiedTarget = ref('')
 
 const promptExamples = [
-  '帮我采集「Alina霖子」最近的公众号文章和视频号作品，对比整理她的核心观点。',
-  '帮我搜一下微信视频号里最近一周最热的「AI Agent」内容，挑重点整理文案。',
-  '在我已存的公众号文章与视频号库里搜索和「一人公司」相关的内容，并调出原文分析。',
-  '帮我提取这篇公众号链接 https://mp.weixin.qq.com/s/... 或视频号短链 https://weixin.qq.com/sph/... 的完整内容。',
+  '帮我采集「Alina霖子」最近的公众号文章、视频号作品和小红书笔记，对比整理她的核心观点。',
+  '帮我看看今天小红书实时热搜榜 TOP20 有哪些话题，再搜一下「AI 工作流」最近一周最热的小红书笔记。',
+  '帮我提取这条小红书分享口令 http://xhslink.com/...（或公众号/视频号链接）的完整正文、配图与热门评论。',
+  '帮我把这个 B 站 UP 主主页 https://space.bilibili.com/...（或播客 RSS / GitHub 仓库）加入信源并同步最新内容。',
+  '在我已存的公众号、视频号与小红书素材库里搜索和「一人公司」相关的内容，调出原文做选题梳理。',
 ]
 
 const capabilityList = [
-  { name: 'list_accounts', desc: '查看工作区内已收录/已订阅的全部公众号、视频号博主概况与配额状态' },
+  { name: 'list_accounts', desc: '查看工作区内已收录/订阅的公众号、视频号与小红书整体概况及配额状态' },
   { name: 'search_articles', desc: '按公众号名称、正文/标题关键词、最近天数跨库检索公众号文章' },
   { name: 'get_article', desc: '按文章 ID、微信链接或标题调取单篇公众号完整核验正文' },
   { name: 'fetch_article_by_url', desc: '发送任意 mp.weixin.qq.com 链接，自动抓取核验发布号与完整正文并入库' },
   { name: 'collect_account_articles', desc: '直接报公众号名字（免扫码），自动发现公众号历史文章并核验提取正文入库' },
   { name: 'trigger_subscription_crawl', desc: '远程触发已扫码绑定的微信订阅抓取（支持指定单个公众号优先抓取）' },
-  { name: 'list_channels_videos', desc: '按博主名或关键词在工作区已存视频号库中本地秒查作品与文案' },
+  { name: 'list_channels_videos', desc: '按博主名或关键词在工作区已存视频号库中免费秒查作品与文案' },
   { name: 'collect_channels_account', desc: '输入视频号博主名称或 sph 短号（免扫码），拉取主页最新约 15 条视频文案与互动数据' },
-  { name: 'search_channels_videos', desc: '按关键词全网搜索微信视频号作品（支持最新/最热排序、时间范围与时长筛选）' },
-  { name: 'get_channels_video_detail', desc: '发送视频号分享短链 weixin.qq.com/sph/... 或作品 ID，读取完整文案、互动指标与媒体流信息' },
+  { name: 'search_channels_videos', desc: '按关键词搜索微信视频号作品（支持最新/最热排序、时间范围与时长筛选）' },
+  { name: 'get_channels_video_detail', desc: '发送视频号分享短链 weixin.qq.com/sph/... 或作品 ID，读取完整文案与互动指标' },
+  { name: 'list_xhs_notes', desc: '按博主名、关键词或图文/视频类型在工作区已存小红书库中免费秒查笔记' },
+  { name: 'collect_xhs_creator', desc: '输入小红书博主名称、主页链接或分享口令，免登录拉取主页最新约 20 篇笔记入库' },
+  { name: 'search_xhs_notes', desc: '按关键词搜索小红书笔记（支持综合/最新/最热/最多收藏排序，以及图文/视频与时间筛选）' },
+  { name: 'get_xhs_note_detail', desc: '粘贴小红书手机分享口令 xhslink.com/... 或网页链接，提取完整正文、高清图集、标签与热门评论' },
+  { name: 'get_xhs_hot_trends', desc: '免费获取第三方公开聚合的小红书热搜榜快照（默认 TOP20，支持按关键词过滤）' },
+  { name: 'list_external_sources', desc: '查看当前工作区已配置的外部信源（B站空间/视频、GitHub 仓库、播客与文章 RSS）' },
+  { name: 'collect_external_source', desc: '发送 B站 UP 主空间、B站视频、GitHub 仓库或播客/文章 RSS 链接，自动识别并同步入库' },
+  { name: 'sync_external_sources', desc: '一键刷新同步工作区内已启用的全部或指定外部信源' },
 ]
 
 const activeTokenDisplay = computed(() =>
@@ -147,7 +156,7 @@ onMounted(() => {
           <div>
             <h1>WorkBuddy / MCP 远程接入</h1>
             <p class="site-meta">
-              把你的独立公众号数据空间（<strong>{{ viewer?.username }}</strong>）接入腾讯 WorkBuddy 或任意支持 Streamable HTTP 的 MCP 客户端，直接用自然语言查文章、抓链接、采新号。
+              把你的独立内容数据空间（<strong>{{ viewer?.username }}</strong>）接入腾讯 WorkBuddy 或任意支持 Streamable HTTP 的 MCP 客户端，直接用自然语言查素材、采公众号与视频号、抓小红书笔记及同步 B站 / 播客 / RSS 信源。
             </p>
           </div>
         </div>
@@ -262,7 +271,7 @@ onMounted(() => {
       <section class="site-card">
         <h2>3. 在 WorkBuddy 里直接怎么问？</h2>
         <p class="site-meta">
-          连接成功后无需记命令，直接告诉 WorkBuddy 你想要什么公众号或文章数据即可。点击右侧可复制常用指令：
+          连接成功后无需记命令，直接告诉 WorkBuddy 你想查哪位博主、搜什么主题或提取哪条链接即可。点击右侧可复制常用指令：
         </p>
         <ul class="site-list">
           <li v-for="(prompt, idx) in promptExamples" :key="idx">
@@ -278,7 +287,7 @@ onMounted(() => {
         </ul>
 
         <details class="mcp-tools-details">
-          <summary>查看已向 WorkBuddy 开放的 10 项公众号与视频号工具</summary>
+          <summary>查看已向 WorkBuddy 开放的全部 {{ capabilityList.length }} 项多平台采集工具（公众号 / 视频号 / 小红书 / B站 / 播客 / GitHub / RSS）</summary>
           <ul class="mcp-tool-list">
             <li v-for="cap in capabilityList" :key="cap.name">
               <code>{{ cap.name }}</code>：{{ cap.desc }}

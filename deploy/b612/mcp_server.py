@@ -28,6 +28,7 @@ from public_collection import MAX_MONID_CENTS, article_id, clean_article_title, 
 from public_discovery import canonical_article
 from public_reader import read_wechat_article
 import wechat_media
+import xhs_media
 
 router = APIRouter()
 
@@ -44,12 +45,18 @@ SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 WORD_RE = re.compile(r"[\u3400-\u9fff]|[^\W_\u3400-\u9fff]+", re.UNICODE)
 
 SERVER_INSTRUCTIONS = (
-    "微信公众号与视频号数据采集 MCP 服务（独立隔离工作区）。"
+    "多平台内容采集 MCP 服务（独立隔离工作区），覆盖微信公众号、微信视频号、小红书、B站、GitHub、播客与通用 RSS。"
     "推荐调用顺序："
     "1) 公众号数据：先用 list_accounts / search_articles 查本地已存文章，读全文用 get_article；"
     "若本地没有目标公众号文章，调用 collect_account_articles 按公众号名称直接抓取最新文章与正文，或传入 mp.weixin.qq.com 链接调用 fetch_article_by_url；"
     "2) 视频号数据：先用 list_channels_videos 查本地已存视频号记录；需要拉取某位视频号博主主页作品时调用 collect_channels_account；"
-    "需要按主题关键词搜视频号时调用 search_channels_videos；给定视频号分享短链（weixin.qq.com/sph/...）或 video_id 时调用 get_channels_video_detail。"
+    "需要按主题关键词搜视频号时调用 search_channels_videos；给定视频号分享短链（weixin.qq.com/sph/...）或 video_id 时调用 get_channels_video_detail；"
+    "3) 小红书数据：先用 list_xhs_notes 查本地已存小红书笔记（0 费用）；需要抓取某位小红书博主主页最新笔记时调用 collect_xhs_creator；"
+    "需要按主题关键词搜小红书笔记时调用 search_xhs_notes；给定小红书手机分享口令（xhslink.com/...）、网页链接或 note_id 读取全文/原图/热门评论时调用 get_xhs_note_detail；"
+    "查看当前小红书热搜趋势词（0 费用公开快照）时调用 get_xhs_hot_trends；"
+    "4) 外部信源（B站空间 / B站视频 / GitHub 仓库 / 播客 RSS / 通用 RSS）：先用 list_external_sources 查已配置信源；"
+    "拿到链接时直接调用 collect_external_source，它会自动识别类型、登记配置并同步到统一内容池；"
+    "需要重跑已有信源时调用 sync_external_sources。"
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -311,6 +318,237 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_external_sources",
+        "description": "列出当前工作区已配置的外部信源（B站空间 / B站视频 / GitHub 仓库 / 播客 RSS / 通用 RSS）及其启用状态与同步选项。0 费用即时返回。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "collect_external_source",
+        "description": "传入一个外部信源链接（B站 UP 主空间、B站视频、GitHub 仓库、播客 RSS 或通用 RSS），自动识别类型、写入工作区信源配置并立即同步到统一内容池。已存在的同一链接会更新配置而非重复新增。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "信源链接：B站空间 https://space.bilibili.com/<mid>/video、B站视频 https://www.bilibili.com/video/BV...、GitHub 仓库 https://github.com/<owner>/<repo>、播客或文章 RSS 地址。",
+                },
+                "source_type": {
+                    "type": "string",
+                    "enum": ["auto", "github_repo", "bilibili_space", "bilibili_video", "podcast_feed", "rss_feed"],
+                    "description": "信源类型，默认 auto 按链接自动识别。识别失败时显式指定。",
+                    "default": "auto",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "信源显示名称（可选；留空则自动取 UP 主名、视频标题、owner/repo 或域名）。",
+                },
+                "human_reason": {
+                    "type": "string",
+                    "description": "为什么要采集这个信源（可选，会记录在配置里便于后续复盘）。",
+                },
+                "transcribe": {
+                    "type": "boolean",
+                    "description": "是否对音视频做语音转写（会调用付费 ASR，默认 false）。",
+                    "default": False,
+                },
+                "max_items": {
+                    "type": "integer",
+                    "description": "单次同步最多抓取条数（1-200，可选；留空则用各类型默认值：B站空间 100、播客 3）。",
+                    "minimum": 1,
+                    "maximum": 200,
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "写入内容池时附带的标签（可选，最多 10 个）。",
+                    "maxItems": 10,
+                },
+                "sync_now": {
+                    "type": "boolean",
+                    "description": "是否写入配置后立即同步一次（默认 true）。设为 false 则只登记信源，留待后续 sync_external_sources 触发。",
+                    "default": True,
+                },
+                "include_content": {
+                    "type": "boolean",
+                    "description": "是否在返回结果中附带本次同步条目的正文（默认 false，只返回标题与元数据以控制响应体积）。",
+                    "default": False,
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sync_external_sources",
+        "description": "把当前工作区已启用的外部信源重新同步到统一内容池。可指定 source_id 只同步一个信源；留空则同步全部已启用信源。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {
+                    "type": "string",
+                    "description": "只同步这一个信源 ID（可选；留空同步全部已启用信源）。",
+                },
+                "include_content": {
+                    "type": "boolean",
+                    "description": "是否在返回结果中附带本次同步条目的正文（默认 false）。",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_xhs_notes",
+        "description": "在当前工作区已保存的小红书笔记库中按博主名称、关键词、笔记类型（图文/视频）本地秒查，0 费用即时返回。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "creator": {
+                    "type": "string",
+                    "description": "小红书博主名称、小红书号或 24 位 user_id（可选）。",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "检索关键词，同时匹配标题、正文、话题标签与博主名（可选）。",
+                },
+                "note_type": {
+                    "type": "string",
+                    "enum": ["all", "normal", "video"],
+                    "description": "笔记类型筛选：all=全部，normal=图文笔记，video=视频笔记（默认 all）。",
+                    "default": "all",
+                },
+                "has_full_text_only": {
+                    "type": "boolean",
+                    "description": "是否只返回已拉取完整详情正文的笔记（默认 false）。",
+                    "default": False,
+                },
+                "include_content": {
+                    "type": "boolean",
+                    "description": "是否返回完整正文、图片列表与已缓存评论（默认 false，返回前 600 字摘要）。",
+                    "default": False,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回条数（1-100，默认 20）。",
+                    "default": 20,
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "collect_xhs_creator",
+        "description": "输入小红书博主名称（如 Alina霖子）、小红书主页链接（xiaohongshu.com/user/profile/...）、24 位 user_id 或手机分享短链（xhslink.com/...），免 Cookie 自动拉取该博主最新约 20 篇笔记入库。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "creator": {
+                    "type": "string",
+                    "description": "小红书博主名称、主页链接、24 位 user_id 或 xhslink.com 分享文本。",
+                },
+            },
+            "required": ["creator"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_xhs_notes",
+        "description": "按关键词实时搜索小红书笔记（支持按综合/最新/最热/最多收藏/最多评论排序，以及按图文/视频与发布时间筛选），结果自动存入当前工作区小红书库。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {
+                    "type": "string",
+                    "description": "小红书搜索关键词（1-100 字，例如：一人公司、商业教练、AI 工作流）。",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["general", "latest", "hot", "most_saved", "most_commented"],
+                    "description": "排序方式：general=综合，latest=最新，hot=最热/最多点赞，most_saved=最多收藏，most_commented=最多评论（默认 general）。",
+                    "default": "general",
+                },
+                "note_type": {
+                    "type": "string",
+                    "enum": ["all", "normal", "video"],
+                    "description": "笔记类型筛选：all=不限，normal=图文笔记，video=视频笔记（默认 all）。",
+                    "default": "all",
+                },
+                "publish_time": {
+                    "type": "string",
+                    "enum": ["all", "day", "week", "month", "half_year"],
+                    "description": "发布时间范围：all=不限，day=24小时内，week=最近一周，month=最近30天，half_year=最近半年（默认 all）。",
+                    "default": "all",
+                },
+            },
+            "required": ["keyword"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_xhs_note_detail",
+        "description": "读取或实时抓取单篇小红书笔记的完整正文、全套顺序原图链接、视频地址、话题标签与高赞评论。支持直接粘贴小红书 App 分享口令（含 xhslink.com/...）、网页链接或 24 位 note_id；命中本地完整缓存时 0 费用直接返回。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note_id": {
+                    "type": "string",
+                    "description": "24 位十六进制小红书笔记 ID（可选）。",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "小红书网页链接（xiaohongshu.com/explore/... 或 xhslink.com/...，可选）。",
+                },
+                "share_text": {
+                    "type": "string",
+                    "description": "从手机小红书直接复制出来的整段分享口令文本（包含 xhslink.com 或 xhslink.cn 短链，可选）。",
+                },
+                "include_comments": {
+                    "type": "boolean",
+                    "description": "是否同时拉取该笔记的高赞评论列表（默认 false）。",
+                    "default": False,
+                },
+                "force_refresh": {
+                    "type": "boolean",
+                    "description": "即使本地已有完整正文缓存也强制重新抓取最新互动数据（默认 false）。",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_xhs_hot_trends",
+        "description": "免费（0 费用）获取当前第三方公开聚合的小红书热搜快照（默认 TOP20），保留原榜序号与页面展示热度值，支持按关键词过滤并带 10 分钟本地缓存与异常优雅降级。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "查看前 N 名热搜（1-50，默认 20）。",
+                    "default": 20,
+                    "minimum": 1,
+                    "maximum": 50,
+                },
+                "keyword": {
+                    "type": "string",
+                    "description": "按关键词筛选相关话题（可选，保留原榜排名序号）。",
+                },
+                "force_refresh": {
+                    "type": "boolean",
+                    "description": "是否跳过 10 分钟本地快照缓存强制刷新公开页面（默认 false）。",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -488,6 +726,7 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
     )
 
     channels_archive = wechat_media.list_archived_channel_videos(service, limit=1)
+    xhs_archive = xhs_media.list_archived_xhs_notes(service, limit=1)
     creds = backend_api._public_credentials()
     policy = backend_api._policy_view(backend_api._read_policy())
     sched = service.read_schedule()
@@ -498,6 +737,10 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
         "channels_summary": {
             "total_videos": channels_archive["total"],
             "creators": channels_archive["creators"],
+        },
+        "xhs_summary": {
+            "total_notes": xhs_archive["total"],
+            "creators": xhs_archive["creators"],
         },
         "workspace_status": {
             "owner": service.owner,
@@ -512,9 +755,9 @@ def _run_list_accounts(args: dict[str, Any]) -> dict[str, Any]:
         },
     }
     summary = (
-        f"当前工作区共有 {len(accounts_out)} 个公众号记录、{channels_archive['total']} 条视频号作品记录。"
-        if (accounts_out or channels_archive["total"])
-        else "当前工作区暂无已存记录。可调用 collect_account_articles 按名采集公众号，或调用 collect_channels_account / search_channels_videos 采集视频号。"
+        f"当前工作区共有 {len(accounts_out)} 个公众号记录、{channels_archive['total']} 条视频号记录、{xhs_archive['total']} 篇小红书笔记。"
+        if (accounts_out or channels_archive["total"] or xhs_archive["total"])
+        else "当前工作区暂无已存记录。可调用 collect_account_articles 采集公众号、collect_channels_account 采集视频号，或调用 collect_xhs_creator / search_xhs_notes 采集小红书。"
     )
     return _tool_result(payload, summary)
 
@@ -1258,6 +1501,456 @@ def _run_get_channels_video_detail(args: dict[str, Any]) -> dict[str, Any]:
     return _tool_result(res, summary)
 
 
+# ── External sources (B站 / GitHub / 播客 / RSS) ─────────────────────────────
+# 这些采集器在 src/content_loop 里早已实现，但此前只有管理界面能用。
+# 这里把它们封装成 Agent 可调用的工具，写入路径沿用 api.py 的默认解析，
+# 在成员进程里会经 /opt/wxcollect/backend/data 符号链接落到各自的 home/data。
+
+_EXTERNAL_TYPE_LABELS = {
+    "github_repo": "GitHub 仓库",
+    "bilibili_space": "B站空间",
+    "bilibili_video": "B站视频",
+    "podcast_feed": "播客 RSS",
+    "rss_feed": "通用 RSS",
+}
+
+# build_media_source_config 只覆盖媒体类信源，GitHub 仓库需要自己拼配置。
+_GITHUB_DEFAULT_OPTIONS = {
+    "include": ["README", "docs", "releases"],
+    "docs_paths": ["docs"],
+}
+
+
+def _external_type_label(source_type: str) -> str:
+    return _EXTERNAL_TYPE_LABELS.get(source_type, source_type or "未知")
+
+
+def _expect_str_list(args: dict[str, Any], key: str, max_items: int, max_len: int = 60) -> list[str] | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, list):
+        raise _ToolInputError(f"参数 {key} 必须为字符串数组")
+    if len(val) > max_items:
+        raise _ToolInputError(f"参数 {key} 最多 {max_items} 项")
+    cleaned: list[str] = []
+    for item in val:
+        if not isinstance(item, str):
+            raise _ToolInputError(f"参数 {key} 必须为字符串数组")
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", item).strip()
+        if not text:
+            continue
+        if len(text) > max_len:
+            raise _ToolInputError(f"参数 {key} 的单项长度不能超过 {max_len}")
+        cleaned.append(text)
+    return cleaned or None
+
+
+def _patch_source_options(source_id: str, overrides: dict[str, Any]) -> bool:
+    """把 overrides 合并进已落盘信源的 options。返回是否改动。"""
+    if not overrides:
+        return False
+    from src.content_loop.store import EXTERNAL_SOURCES_FILE
+
+    path = Path(EXTERNAL_SOURCES_FILE)
+    if not path.is_file():
+        return False
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    sources = raw.get("sources", []) if isinstance(raw, dict) else raw
+    if not isinstance(sources, list):
+        return False
+    changed = False
+    for source in sources:
+        if not isinstance(source, dict) or str(source.get("id")) != source_id:
+            continue
+        options = source.get("options")
+        if not isinstance(options, dict):
+            options = {}
+            source["options"] = options
+        for key, value in overrides.items():
+            if options.get(key) != value:
+                options[key] = value
+                changed = True
+    if changed:
+        payload = raw if isinstance(raw, dict) else {"sources": sources}
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return changed
+
+
+def _upsert_github_source(*, url: str, name: str, human_reason: str, tags: list[str] | None) -> dict[str, Any]:
+    """GitHub 仓库没有现成的配置构建器，按 sync_github_repo_source 期望的形状写入。"""
+    from src.content_loop.external_sources import parse_github_repo_url
+    from src.content_loop.store import EXTERNAL_SOURCES_FILE
+
+    try:
+        owner, repo = parse_github_repo_url(url)
+    except Exception as exc:  # noqa: BLE001 - 统一转成可读的工具入参错误
+        raise _ToolInputError(f"无法解析 GitHub 仓库链接：{exc}") from exc
+
+    source_id = f"github-{owner.lower()}-{repo.lower()}"
+    canonical = f"https://github.com/{owner}/{repo}"
+    source = {
+        "id": source_id,
+        "type": "github_repo",
+        "name": name.strip() or f"{owner}/{repo}",
+        "url": canonical,
+        "enabled": True,
+        "human_reason": human_reason.strip() or "跟踪该仓库的 README、docs 与 releases 变化。",
+        "options": dict(_GITHUB_DEFAULT_OPTIONS),
+    }
+    if tags:
+        source["options"]["tags"] = tags
+
+    path = Path(EXTERNAL_SOURCES_FILE)
+    raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"sources": []}
+    if isinstance(raw, list):
+        raw = {"sources": raw}
+    sources = [item for item in raw.get("sources", []) if isinstance(item, dict)]
+    created = True
+    for index, current in enumerate(sources):
+        if str(current.get("id")) == source_id or str(current.get("url")) == canonical:
+            merged_options = {**source["options"], **(current.get("options") or {})}
+            source["options"] = merged_options
+            if not name.strip() and current.get("name"):
+                source["name"] = current["name"]
+            if not human_reason.strip() and current.get("human_reason"):
+                source["human_reason"] = current["human_reason"]
+            sources[index] = {**current, **source}
+            created = False
+            break
+    else:
+        sources.append(source)
+    raw["sources"] = sources
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"created": created, "source": source, "config_path": str(path)}
+
+
+def _synced_items_preview(source_ids: list[str], include_content: bool, limit: int = 20) -> list[dict[str, Any]]:
+    """取本次同步涉及信源在内容池里的最新条目，供 Agent 直接消费。"""
+    from src.content_loop import list_content_items
+
+    wanted = {str(sid) for sid in source_ids if str(sid).strip()}
+    rows = list_content_items(limit=200, include_content=include_content)
+    picked = [row for row in rows if str(row.get("source_id") or "") in wanted]
+    return picked[:limit]
+
+
+def _run_list_external_sources(args: dict[str, Any]) -> dict[str, Any]:
+    if args:
+        unknown = set(args.keys())
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(unknown))}")
+    from src.content_loop import load_external_source_configs
+
+    configs = load_external_source_configs(allow_example=False)
+    sources_out = []
+    for source in configs.get("sources", []):
+        options = source.get("options") or {}
+        sources_out.append({
+            "id": source["id"],
+            "type": source["type"],
+            "type_label": _external_type_label(source["type"]),
+            "name": source["name"],
+            "url": source["url"],
+            "enabled": source["enabled"],
+            "human_reason": source.get("human_reason") or "",
+            "max_items": options.get("max_items"),
+            "transcribe": options.get("transcribe"),
+            "tags": options.get("tags") or [],
+        })
+    enabled_count = sum(1 for item in sources_out if item["enabled"])
+    payload = {
+        "total": len(sources_out),
+        "enabled": enabled_count,
+        "sources": sources_out,
+        "config_path": configs.get("path", ""),
+    }
+    if sources_out:
+        summary = f"当前工作区共配置 {len(sources_out)} 个外部信源，其中 {enabled_count} 个已启用。"
+    else:
+        summary = "当前工作区还没有配置外部信源。可调用 collect_external_source 传入 B站 / GitHub / 播客 / RSS 链接直接采集。"
+    return _tool_result(payload, summary)
+
+
+def _run_collect_external_source(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"url", "source_type", "name", "human_reason", "transcribe", "max_items", "tags", "sync_now", "include_content"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    raw_url = _expect_optional_str(args, "url", 4096)
+    if not raw_url:
+        raise _ToolInputError("参数 url 不能为空")
+    requested_type = _expect_optional_str(args, "source_type", 40) or "auto"
+    if requested_type not in {"auto", *_EXTERNAL_TYPE_LABELS}:
+        raise _ToolInputError(f"参数 source_type 不受支持：{requested_type}")
+    name = _expect_optional_str(args, "name", 200)
+    human_reason = _expect_optional_str(args, "human_reason", 500)
+    transcribe = _expect_bool(args, "transcribe", False)
+    max_items = _expect_int(args, "max_items", None, 1, 200)
+    tags = _expect_str_list(args, "tags", 10)
+    sync_now = _expect_bool(args, "sync_now", True)
+    include_content = _expect_bool(args, "include_content", False)
+
+    from src.content_loop import SourceConfigError, infer_source_type
+
+    resolved_type = requested_type
+    if resolved_type == "auto":
+        if re.match(r"^https?://(www\.)?github\.com/[^/]+/[^/]+", raw_url, re.IGNORECASE):
+            resolved_type = "github_repo"
+        else:
+            try:
+                resolved_type = infer_source_type(raw_url)
+            except SourceConfigError as exc:
+                return _tool_result(
+                    {"ok": False, "url": raw_url, "reason": str(exc)},
+                    f"无法识别链接类型：{exc}。请显式指定 source_type。",
+                    is_error=True,
+                )
+
+    try:
+        if resolved_type == "github_repo":
+            result = _upsert_github_source(url=raw_url, name=name, human_reason=human_reason, tags=tags)
+        else:
+            from src.content_loop import upsert_media_source_config
+            from src.content_loop.store import EXTERNAL_SOURCES_FILE
+
+            result = upsert_media_source_config(
+                url=raw_url,
+                source_type=resolved_type,
+                name=name,
+                human_reason=human_reason,
+                transcribe=transcribe,
+                tags=tags,
+                enabled=True,
+                config_path=EXTERNAL_SOURCES_FILE,
+            )
+    except _ToolInputError:
+        raise
+    except SourceConfigError as exc:
+        return _tool_result(
+            {"ok": False, "url": raw_url, "reason": str(exc)},
+            f"信源配置无效：{exc}",
+            is_error=True,
+        )
+
+    source = result["source"]
+    overrides: dict[str, Any] = {}
+    if max_items is not None:
+        overrides["max_items"] = max_items
+    if resolved_type != "github_repo":
+        overrides["transcribe"] = transcribe
+    if _patch_source_options(str(source["id"]), overrides):
+        source = {**source, "options": {**(source.get("options") or {}), **overrides}}
+
+    sync_result = None
+    items: list[dict[str, Any]] = []
+    if sync_now:
+        from src.content_loop import sync_external_sources as run_sync
+
+        sync_result = run_sync(
+            config_path=Path(result["config_path"]),
+            source_ids=[str(source["id"])],
+            use_example=False,
+        )
+        if include_content or sync_result.get("items_synced"):
+            items = _synced_items_preview([str(source["id"])], include_content)
+
+    payload = {
+        "ok": True,
+        "created": bool(result.get("created")),
+        "source": {
+            "id": source["id"],
+            "type": source["type"],
+            "type_label": _external_type_label(str(source["type"])),
+            "name": source["name"],
+            "url": source["url"],
+            "enabled": source.get("enabled", True),
+            "options": source.get("options") or {},
+        },
+        "synced": sync_now,
+        "items_synced": int((sync_result or {}).get("items_synced") or 0),
+        "errors": (sync_result or {}).get("errors") or [],
+        "items": items,
+    }
+    action = "新增" if payload["created"] else "更新"
+    if sync_now:
+        summary = (
+            f"已{action}外部信源「{source['name']}」（{payload['source']['type_label']}），"
+            f"本次同步 {payload['items_synced']} 条"
+            + (f"，{len(payload['errors'])} 个错误。" if payload["errors"] else "。")
+        )
+    else:
+        summary = f"已{action}外部信源「{source['name']}」（{payload['source']['type_label']}），尚未同步。"
+    return _tool_result(payload, summary)
+
+
+def _run_sync_external_sources(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"source_id", "include_content"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    source_id = _expect_optional_str(args, "source_id", 200)
+    include_content = _expect_bool(args, "include_content", False)
+
+    from src.content_loop import load_external_source_configs, sync_external_sources as run_sync
+
+    configs = load_external_source_configs(allow_example=False)
+    known_ids = {str(item["id"]) for item in configs.get("sources", [])}
+    if source_id and source_id not in known_ids:
+        return _tool_result(
+            {"ok": False, "reason": f"当前工作区没有 ID 为 {source_id} 的外部信源", "known_ids": sorted(known_ids)},
+            f"未找到外部信源 {source_id}。可先调用 list_external_sources 查看已配置的信源。",
+            is_error=True,
+        )
+
+    selected = [source_id] if source_id else None
+    sync_result = run_sync(source_ids=selected, use_example=False)
+    synced_ids = [str(item.get("id") or "") for item in sync_result.get("source_results", [])]
+    items = _synced_items_preview(synced_ids, include_content) if sync_result.get("items_synced") else []
+
+    payload = {
+        "ok": True,
+        "sources_selected": int(sync_result.get("sources_selected") or 0),
+        "sources_synced": int(sync_result.get("sources_synced") or 0),
+        "sources_skipped": int(sync_result.get("sources_skipped") or 0),
+        "items_synced": int(sync_result.get("items_synced") or 0),
+        "errors": sync_result.get("errors") or [],
+        "items": items,
+    }
+    summary = (
+        f"已同步 {payload['sources_synced']} 个外部信源，共 {payload['items_synced']} 条内容"
+        + (f"，{len(payload['errors'])} 个错误。" if payload["errors"] else "。")
+    )
+    if payload["sources_selected"] == 0:
+        summary = "当前工作区没有已启用的外部信源可同步。可先调用 collect_external_source 添加信源。"
+    return _tool_result(payload, summary)
+
+
+# ── Xiaohongshu (小红书) MCP Tools ────────────────────────────────────────────
+
+def _run_list_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"creator", "query", "note_type", "has_full_text_only", "include_content", "limit"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    creator = _expect_optional_str(args, "creator", 160)
+    query = _expect_optional_str(args, "query", 200)
+    note_type = _expect_optional_str(args, "note_type", 20) or "all"
+    if note_type not in {"all", "normal", "video"}:
+        raise _ToolInputError(f"参数 note_type 无效：{note_type}")
+    has_full_text_only = _expect_bool(args, "has_full_text_only", False)
+    include_content = _expect_bool(args, "include_content", False)
+    limit = _expect_int(args, "limit", 20, 1, 100) or 20
+
+    res = xhs_media.list_archived_xhs_notes(
+        public_collection.store(),
+        creator=creator,
+        query=query,
+        note_type="" if note_type == "all" else note_type,
+        has_full_text_only=has_full_text_only,
+        include_content=include_content,
+        limit=limit,
+    )
+    summary = (
+        f"小红书本地库共匹配 {res['total']} 篇笔记，本次返回 {len(res['items'])} 篇。"
+        if res["total"]
+        else "当前工作区未找到匹配的小红书笔记。可调用 collect_xhs_creator 按博主采集，或调用 search_xhs_notes 按关键词搜索。"
+    )
+    return _tool_result(res, summary)
+
+
+def _run_collect_xhs_creator(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"creator"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    creator = _expect_optional_str(args, "creator", 500)
+    if not creator:
+        raise _ToolInputError("参数 creator 不能为空")
+    try:
+        res = xhs_media.collect_xhs_creator(public_collection.store(), creator)
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "creator": creator, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    nick = res["creator"].get("nickname") or creator
+    summary = f"已采集小红书博主「{nick}」最新 {res['fetched_count']} 篇笔记并存入工作区。"
+    return _tool_result(res, summary)
+
+
+def _run_search_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"keyword", "sort", "note_type", "publish_time"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    keyword = _expect_optional_str(args, "keyword", 100)
+    if not keyword:
+        raise _ToolInputError("参数 keyword 不能为空")
+    sort = _expect_optional_str(args, "sort", 30) or "general"
+    note_type = _expect_optional_str(args, "note_type", 20) or "all"
+    publish_time = _expect_optional_str(args, "publish_time", 20) or "all"
+    try:
+        res = xhs_media.search_xhs_by_keyword(
+            public_collection.store(),
+            keyword,
+            sort=sort,
+            note_type=note_type,
+            publish_time=publish_time,
+        )
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "keyword": keyword, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    summary = f"小红书关键词「{keyword}」搜索完成：共入库并返回 {res['fetched_count']} 篇笔记。"
+    return _tool_result(res, summary)
+
+
+def _run_get_xhs_note_detail(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"note_id", "url", "share_text", "include_comments", "force_refresh"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    note_id = _expect_optional_str(args, "note_id", 64)
+    url = _expect_optional_str(args, "url", 2048)
+    share_text = _expect_optional_str(args, "share_text", 1024)
+    include_comments = _expect_bool(args, "include_comments", False)
+    force_refresh = _expect_bool(args, "force_refresh", False)
+    if not (note_id or url or share_text):
+        raise _ToolInputError("请至少提供 note_id、url 或 share_text 之一")
+    try:
+        res = xhs_media.fetch_xhs_note_detail(
+            public_collection.store(),
+            note_id=note_id,
+            url=url,
+            share_text=share_text,
+            include_comments=include_comments,
+            force_refresh=force_refresh,
+        )
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    n = res["note"]
+    cache_tag = "（命中本地缓存，0 费用）" if res.get("cached") else ""
+    summary = (
+        f"已获取小红书笔记详情{cache_tag}：《{n['title'] or n['note_id']}》"
+        f"（博主：{n['nickname'] or '未知'}，点赞 {n['like_count']} / 收藏 {n['collect_count']}，共 {n['image_count']} 张图）。"
+    )
+    return _tool_result(res, summary)
+
+
+def _run_get_xhs_hot_trends(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"limit", "keyword", "force_refresh"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    limit = _expect_int(args, "limit", 20, 1, 50) or 20
+    keyword = _expect_optional_str(args, "keyword", 60)
+    force_refresh = _expect_bool(args, "force_refresh", False)
+    try:
+        res = xhs_media.fetch_xhs_hot_trends(
+            public_collection.store(),
+            limit=limit,
+            keyword=keyword,
+            force_refresh=force_refresh,
+        )
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+    if res["items"]:
+        top_preview = "、".join(f"#{item['rank']} {item['topic']}" for item in res["items"][:3])
+        summary = f"已获取第三方小红书热搜快照（共 {res['count']} 条，0 费用）：{top_preview}。"
+    else:
+        summary = "当前第三方小红书热搜聚合页暂未返回有效榜单（已优雅降级，0 费用）。"
+    return _tool_result(res, summary)
+
+
 TOOL_HANDLERS = {
     "list_accounts": _run_list_accounts,
     "search_articles": _run_search_articles,
@@ -1269,6 +1962,14 @@ TOOL_HANDLERS = {
     "collect_channels_account": _run_collect_channels_account,
     "search_channels_videos": _run_search_channels_videos,
     "get_channels_video_detail": _run_get_channels_video_detail,
+    "list_external_sources": _run_list_external_sources,
+    "collect_external_source": _run_collect_external_source,
+    "sync_external_sources": _run_sync_external_sources,
+    "list_xhs_notes": _run_list_xhs_notes,
+    "collect_xhs_creator": _run_collect_xhs_creator,
+    "search_xhs_notes": _run_search_xhs_notes,
+    "get_xhs_note_detail": _run_get_xhs_note_detail,
+    "get_xhs_hot_trends": _run_get_xhs_hot_trends,
 }
 
 

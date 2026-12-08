@@ -27,24 +27,48 @@ const articlesStore = useArticlesStore()
 const configStore = useConfigStore()
 const contentItemsStore = useContentItemsStore()
 
-const allNavItems = [
-  { name: '内容池', icon: Database, path: '/' },
-  { name: '公众号', icon: Radio, path: '/feed' },
-  { name: '信源', icon: Radio, path: '/sources' },
-  { name: '闭环', icon: Workflow, path: '/loop' },
-  { name: '统计', icon: BarChart3, path: '/stats' },
-  { name: '配置', icon: Settings, path: '/config' },
-  ...(isHosted ? [
-    { name: '公开链接采集', icon: LinkIcon, path: '/public-collection' },
-    { name: '视频号采集', icon: Video, path: '/channels' },
-    { name: 'WorkBuddy / MCP', icon: Plug, path: '/mcp' },
-    { name: '监听记录', icon: Activity, path: '/monitor' },
-    { name: '我的账号', icon: UserRound, path: '/profile' },
-  ] : []),
-  { name: '操作日志', icon: ScrollText, path: '/logs' },
+const navGroups = [
+  {
+    name: '素材',
+    items: [
+      { name: '内容池', icon: Database, path: '/pool' },
+      { name: '公众号', icon: Radio, path: '/feed' },
+      { name: '信源', icon: Radio, path: '/sources' },
+      { name: '统计', icon: BarChart3, path: '/stats' },
+    ],
+  },
+  {
+    name: '生产',
+    items: [
+      { name: '内容工作台', icon: Workflow, path: '/loop' },
+    ],
+  },
+  {
+    name: '采集',
+    items: [
+      { name: '公开链接采集', icon: LinkIcon, path: '/collect/link', hosted: true },
+      { name: '视频号采集', icon: Video, path: '/collect/channels', hosted: true },
+      { name: '监听记录', icon: Activity, path: '/runs/monitor', hosted: true },
+      { name: '操作日志', icon: ScrollText, path: '/runs/logs' },
+    ],
+  },
+  {
+    name: '系统',
+    items: [
+      { name: '设置', icon: Settings, path: '/settings' },
+      { name: 'WorkBuddy / MCP', icon: Plug, path: '/mcp', hosted: true },
+      { name: '我的账号', icon: UserRound, path: '/account', hosted: true },
+    ],
+  },
 ]
 
-const navItems = computed(() => allNavItems.filter(item => !isMember.value || memberPage(item.path)))
+// 过滤掉当前身份不可见的入口；空分组不渲染标题。
+const visibleGroups = computed(() => navGroups
+  .map(group => ({
+    ...group,
+    items: group.items.filter(item => (!item.hosted || isHosted) && (!isMember.value || memberPage(item.path))),
+  }))
+  .filter(group => group.items.length > 0))
 
 const visibleAccounts = computed(() =>
   articlesStore.accounts
@@ -58,6 +82,7 @@ const sourceTypeOptions = computed(() => Object.entries(contentItemsStore.source
 
 const sourceTypeLabels: Record<string, string> = {
   wechat_article: '公众号',
+  xiaohongshu_note: '小红书',
   github_repo: 'GitHub',
   bilibili_space: 'B站空间',
   bilibili_video: 'B站视频',
@@ -80,7 +105,7 @@ function selectAccount(name: string) {
 function selectSourceType(type: string) {
   const newVal = props.selectedSourceType === type ? '' : type
   emit('update:selectedSourceType', newVal)
-  if (route.path !== '/') router.push('/')
+  if (route.path !== '/pool') router.push('/pool')
 }
 </script>
 
@@ -100,24 +125,29 @@ function selectSourceType(type: string) {
         <span v-if="!collapsed" class="app-sidebar-title">内容中枢</span>
       </div>
 
-      <nav class="app-sidebar-nav space-y-1">
-        <router-link
-          v-for="item in navItems"
-          :key="item.path"
-          :to="item.path"
-          class="app-sidebar-link"
-          :class="[
-            route.path === item.path ? 'app-sidebar-link--active' : '',
-            collapsed ? 'app-sidebar-link--collapsed' : '',
-          ]"
-          :title="collapsed ? item.name : ''"
-        >
-          <component :is="item.icon" class="h-4 w-4 shrink-0" />
-          <span v-if="!collapsed">{{ item.name }}</span>
-        </router-link>
+      <nav class="app-sidebar-nav">
+        <div v-for="group in visibleGroups" :key="group.name" class="app-sidebar-group">
+          <div v-if="!collapsed" class="app-sidebar-section-hd">
+            <span class="app-sidebar-section-label">{{ group.name }}</span>
+          </div>
+          <router-link
+            v-for="item in group.items"
+            :key="item.path"
+            :to="item.path"
+            class="app-sidebar-link"
+            :class="[
+              route.path === item.path ? 'app-sidebar-link--active' : '',
+              collapsed ? 'app-sidebar-link--collapsed' : '',
+            ]"
+            :title="collapsed ? item.name : ''"
+          >
+            <component :is="item.icon" class="h-4 w-4 shrink-0" />
+            <span v-if="!collapsed">{{ item.name }}</span>
+          </router-link>
+        </div>
       </nav>
 
-      <div v-if="!collapsed && route.path === '/'" class="app-sidebar-accounts-wrap">
+      <div v-if="!collapsed && route.path === '/pool'" class="app-sidebar-accounts-wrap">
         <div class="app-sidebar-section-hd">
           <span class="app-sidebar-section-label">来源类型</span>
         </div>

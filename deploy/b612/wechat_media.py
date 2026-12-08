@@ -32,7 +32,9 @@ from monid_reader import (
     _poll_status,
     _request as monid_http_request,
     member_monid_key_path,
+    missing_monid_key_reason,
     monid_configured,
+    system_monid_managed,
 )
 import public_collection
 from public_collection import CN_TZ, LIMIT, article_id, stamp
@@ -134,7 +136,7 @@ def run_tikhub(
     """Verify $0.01 fixed price, durably reserve 1 cent, submit POST /v1/run, and poll to completion."""
     key = monid_api_key()
     if not key:
-        return {"ok": False, "reason": "当前工作区尚未配置可用的数据采集密钥"}
+        return {"ok": False, "reason": missing_monid_key_reason("视频号")}
 
     effective_deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + 55.0)
     try:
@@ -669,7 +671,7 @@ def collect_channels_creator(service: public_collection.Collection, creator: str
     if not 1 <= len(target) <= 256 or re.search(r"[\x00-\x1f\x7f]", target):
         raise HTTPException(422, "请输入有效的视频号博主名称、sph 短号或 v2_...@finder 标识")
     if not monid_configured():
-        raise HTTPException(503, "当前工作区尚未配置视频号数据采集密钥")
+        raise HTTPException(503, missing_monid_key_reason("视频号"))
 
     cost_cents = 0.0
     finder_username = ""
@@ -776,7 +778,7 @@ def search_channels_by_keyword(
     if duration not in {"all", "short", "medium", "long"}:
         raise HTTPException(422, "时长筛选参数无效")
     if not monid_configured():
-        raise HTTPException(503, "当前工作区尚未配置视频号数据采集密钥")
+        raise HTTPException(503, missing_monid_key_reason("视频号"))
 
     res = run_tikhub(
         service,
@@ -852,7 +854,7 @@ def fetch_single_channels_video(
         return {"ok": True, "cached": True, "cost_cents": 0.0, "video": _public_video_view(dict(cached), include_media=True)}
 
     if not monid_configured():
-        raise HTTPException(503, "当前工作区尚未配置视频号数据采集密钥")
+        raise HTTPException(503, missing_monid_key_reason("视频号"))
 
     req_body: dict[str, Any] = {"raw": False}
     if o_id:
@@ -919,7 +921,7 @@ def channels_status():
     service = public_collection.store()
     spend = service.spend_summary()
     archive = list_archived_channel_videos(service, limit=1)
-    managed_by_deploy = bool(os.environ.get("WXCOLLECT_MONID_KEY_FILE")) or Path("/etc/wxcollect/monid/api-key").is_file()
+    managed_by_deploy = system_monid_managed()
     return {
         "configured": monid_configured(),
         "can_configure_member_key": not managed_by_deploy,
@@ -935,7 +937,7 @@ def channels_status():
 
 @router.put("/provider-key")
 def save_member_provider_key(payload: ProviderKeyPayload):
-    if os.environ.get("WXCOLLECT_MONID_KEY_FILE") or Path("/etc/wxcollect/monid/api-key").is_file():
+    if system_monid_managed():
         raise HTTPException(403, "当前工作区的采集密钥由系统部署统一托管。")
     clean = payload.api_key.strip()
     if not re.fullmatch(r"[!-~]{12,512}", clean):
@@ -959,7 +961,7 @@ def save_member_provider_key(payload: ProviderKeyPayload):
 
 @router.delete("/provider-key", status_code=204)
 def delete_member_provider_key():
-    if os.environ.get("WXCOLLECT_MONID_KEY_FILE") or Path("/etc/wxcollect/monid/api-key").is_file():
+    if system_monid_managed():
         raise HTTPException(403, "当前工作区的采集密钥由系统部署统一托管。")
     member_monid_key_path().unlink(missing_ok=True)
 

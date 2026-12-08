@@ -211,6 +211,45 @@ class Collection:
                         fetched_at TEXT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS channel_videos_nick ON channel_videos(nickname);
+                    CREATE TABLE IF NOT EXISTS xhs_notes(
+                        note_id TEXT PRIMARY KEY,
+                        note_type TEXT NOT NULL DEFAULT 'normal',
+                        url TEXT NOT NULL DEFAULT '',
+                        share_url TEXT NOT NULL DEFAULT '',
+                        xsec_token TEXT NOT NULL DEFAULT '',
+                        user_id TEXT NOT NULL DEFAULT '',
+                        nickname TEXT NOT NULL DEFAULT '',
+                        red_id TEXT NOT NULL DEFAULT '',
+                        avatar_url TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        content TEXT NOT NULL DEFAULT '',
+                        has_full_text INTEGER NOT NULL DEFAULT 0,
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        images_json TEXT NOT NULL DEFAULT '[]',
+                        video_url TEXT NOT NULL DEFAULT '',
+                        cover_url TEXT NOT NULL DEFAULT '',
+                        comments_json TEXT NOT NULL DEFAULT '[]',
+                        publish_time TEXT NOT NULL DEFAULT '',
+                        ip_location TEXT NOT NULL DEFAULT '',
+                        like_count INTEGER NOT NULL DEFAULT 0,
+                        collect_count INTEGER NOT NULL DEFAULT 0,
+                        comment_count INTEGER NOT NULL DEFAULT 0,
+                        share_count INTEGER NOT NULL DEFAULT 0,
+                        source_provider TEXT NOT NULL DEFAULT '',
+                        source_mode TEXT NOT NULL DEFAULT '',
+                        fetched_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS xhs_notes_nick ON xhs_notes(nickname);
+                    CREATE INDEX IF NOT EXISTS xhs_notes_user ON xhs_notes(user_id);
+                    CREATE TABLE IF NOT EXISTS xhs_hot_snapshots(
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        source_url TEXT NOT NULL,
+                        observed_at TEXT NOT NULL,
+                        page_updated_raw TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL,
+                        items_json TEXT NOT NULL DEFAULT '[]',
+                        warnings_json TEXT NOT NULL DEFAULT '[]'
+                    );
                 """)
                 db.execute("BEGIN IMMEDIATE")
                 existing = db.execute("SELECT username FROM owner").fetchone()
@@ -552,8 +591,18 @@ class Collection:
             fetched_at=?,body_source=? WHERE run_id=? AND id=?""", (result["title"],result["author"],result["word_count"],
             result["publisher"],result["reason"],stamp(),source,run,aid))
 
-    def reserve_api_call(self, kind: str, endpoint: str, *, run_id: str | None = None, cents: int = 1) -> str | None:
+    def reserve_api_call(
+        self,
+        kind: str,
+        endpoint: str,
+        *,
+        run_id: str | None = None,
+        cents: int = 1,
+        micro_usd: int | None = None,
+    ) -> str | None:
         self.setup()
+        effective_micro = micro_usd if (micro_usd is not None and micro_usd > 0) else max(1, cents) * 10000
+        effective_cents = max(1, (effective_micro + 9999) // 10000)
         call_id = uuid4().hex
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -561,18 +610,18 @@ class Collection:
                 budget = db.execute("SELECT monid_budget_cents FROM runs WHERE id=?", (run_id,)).fetchone()
                 res_used = db.execute("SELECT COALESCE(SUM(monid_reserved_cents),0) FROM results WHERE run_id=?", (run_id,)).fetchone()[0]
                 call_used = db.execute("SELECT COALESCE(SUM(reserved_cents),0) FROM api_calls WHERE run_id=?", (run_id,)).fetchone()[0]
-                if not budget or (res_used + call_used + cents) > (budget[0] or 0):
+                if not budget or (res_used + call_used + effective_cents) > (budget[0] or 0):
                     return None
             spend = self.spend_summary(db)
             if (
-                spend["daily_effective_micro_usd"] + cents * 10000 > spend["daily_limit_cents"] * 10000
-                or spend["monthly_effective_micro_usd"] + cents * 10000 > spend["monthly_limit_cents"] * 10000
+                spend["daily_effective_micro_usd"] + effective_micro > spend["daily_limit_cents"] * 10000
+                or spend["monthly_effective_micro_usd"] + effective_micro > spend["monthly_limit_cents"] * 10000
             ):
                 return None
             db.execute(
                 """INSERT INTO api_calls(id, run_id, kind, endpoint, reserved_cents, cost_micro_usd, remote_run_id, status, created_at)
                    VALUES (?, ?, ?, ?, ?, NULL, '', 'submitting', ?)""",
-                (call_id, run_id, kind, endpoint, cents, stamp()),
+                (call_id, run_id, kind, endpoint, effective_cents, stamp()),
             )
         return call_id
 
