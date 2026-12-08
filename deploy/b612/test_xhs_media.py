@@ -397,6 +397,50 @@ class XhsMediaAndIsolationTests(unittest.TestCase):
             parsed_items, _, _ = xhs_media.parse_public_hot_ranking_html(mk_page(bad_row), limit=10)
             self.assertEqual(parsed_items, [])
 
+    def test_real_everyinfra_flat_fields_and_single_results_dict_contract(self):
+        # Exact live schema observed from everyinfra /xiaohongshu/note and /xiaohongshu/user_posts
+        note_output = {
+            "results": {
+                "id": "6a50d1b6000000001503daba",
+                "url": "https://www.xiaohongshu.com/explore/6a50d1b6000000001503daba?xsec_token=YBAy4Rve%3D",
+                "title": "6月除了跨境，我还靠这些小副业赚了点",
+                "text": "完整正文段落内容。",
+                "like_count": 267,
+                "collect_count": 239,
+                "comment_count": 31,
+                "share_count": 42,
+                "posted_at": "2026-07-10T11:04:22+00:00",
+                "ip_location": None,
+                "author_name": "努力流动的江江",
+                "author_id": "5fe0caf2000000000101f589",
+                "author_red_id": "1085352645",
+                "is_video": False,
+                "avatar_url": "https://sns-avatar-qc.xhscdn.com/avatar/demo.jpg",
+                "images": ["https://sns-webpic-qc.xhscdn.com/1.jpg", "https://sns-webpic-qc.xhscdn.com/2.jpg"],
+                "tags": ["自由职业", "副业"],
+            }
+        }
+        extracted = xhs_media._extract_note_items(note_output)
+        self.assertEqual(len(extracted), 1)
+        norm = xhs_media._normalize_xhs_note(
+            extracted[0],
+            provider="everyinfra",
+            source_mode="note_detail",
+            is_full_detail=True,
+        )
+        self.assertIsNotNone(norm)
+        self.assertEqual(norm["nickname"], "努力流动的江江")
+        self.assertEqual(norm["user_id"], "5fe0caf2000000000101f589")
+        self.assertEqual(norm["red_id"], "1085352645")
+        self.assertEqual(norm["like_count"], 267)
+        self.assertEqual(norm["collect_count"], 239)
+        self.assertEqual(norm["comment_count"], 31)
+        self.assertEqual(norm["share_count"], 42)
+        self.assertEqual(norm["publish_time"], "2026-07-10 19:04:22")
+        self.assertEqual(norm["ip_location"], "")
+        self.assertEqual(len(norm["images"]), 2)
+        self.assertEqual(norm["has_full_text"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,7 @@ import re
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -137,6 +137,13 @@ def format_timestamp(value: Any) -> str:
             num //= 1000
         if num > 1_000_000_000:
             return datetime.fromtimestamp(num, tz=CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    if "T" in raw and len(raw) >= 19:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            pass
     return raw[:64]
 
 
@@ -412,7 +419,10 @@ def parse_xhs_note_target(
                 clean_nid = clean_nid.lower() or extracted_id
                 web_url = f"https://www.xiaohongshu.com/explore/{clean_nid}"
                 if xsec_token:
-                    web_url = f"{web_url}?xsec_token={xsec_token}&xsec_source=pc_feed"
+                    xsec_src = (qs.get("xsec_source") or ["pc_feed"])[0].strip()
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", xsec_src):
+                        xsec_src = "pc_feed"
+                    web_url = f"{web_url}?xsec_token={quote(xsec_token, safe='')}&xsec_source={xsec_src}"
     elif url.strip() and not share_url:
         # User passed a non-Xiaohongshu URL or bare ID in url field
         raw_u = url.strip()
@@ -597,10 +607,40 @@ def _normalize_xhs_note(
         else {}
     )
     fb = fallback_user or {}
-    user_id = str(user_obj.get("user_id") or user_obj.get("userid") or user_obj.get("id") or raw.get("user_id") or fb.get("user_id") or "").strip().lower()
-    nickname = strip_html(user_obj.get("nickname") or user_obj.get("name") or raw.get("nickname") or fb.get("nickname") or "")
-    red_id = str(user_obj.get("red_id") or user_obj.get("redId") or fb.get("red_id") or "").strip()
-    avatar_url = str(user_obj.get("avatar") or user_obj.get("images") or user_obj.get("image") or fb.get("avatar_url") or "").strip()
+    user_id = str(
+        user_obj.get("user_id")
+        or user_obj.get("userid")
+        or user_obj.get("id")
+        or raw.get("author_id")
+        or raw.get("user_id")
+        or fb.get("user_id")
+        or ""
+    ).strip().lower()
+    nickname = strip_html(
+        user_obj.get("nickname")
+        or user_obj.get("name")
+        or raw.get("author_name")
+        or raw.get("nickname")
+        or fb.get("nickname")
+        or ""
+    )
+    red_id = str(
+        user_obj.get("red_id")
+        or user_obj.get("redId")
+        or raw.get("author_red_id")
+        or raw.get("red_id")
+        or fb.get("red_id")
+        or ""
+    ).strip()
+    avatar_url = str(
+        user_obj.get("avatar_url")
+        or user_obj.get("avatar")
+        or user_obj.get("images")
+        or user_obj.get("image")
+        or raw.get("avatar_url")
+        or fb.get("avatar_url")
+        or ""
+    ).strip()
 
     title = strip_html(raw.get("title") or raw.get("display_title") or "")
     body = strip_html(
@@ -615,8 +655,9 @@ def _normalize_xhs_note(
         title = body.splitlines()[0][:80]
 
     raw_type = str(raw.get("type") or raw.get("note_type") or raw.get("content_type") or "").lower()
+    is_video_flag = raw.get("is_video") is True or str(raw.get("is_video") or "").lower() == "true"
     video_url = _extract_video_url(raw)
-    note_type = "video" if (raw_type in {"video", "视频", "视频笔记"} or bool(video_url)) else "normal"
+    note_type = "video" if (is_video_flag or raw_type in {"video", "视频", "视频笔记"} or bool(video_url)) else "normal"
 
     images = _extract_images(raw)
     cover = ""
@@ -624,17 +665,21 @@ def _normalize_xhs_note(
         cover = str(raw["cover"].get("url_default") or raw["cover"].get("url") or "").strip()
     elif isinstance(raw.get("cover"), str):
         cover = raw["cover"].strip()
+    if not cover:
+        cover = str(raw.get("cover_url") or raw.get("image_url") or "").strip()
     cover_url = cover or (images[0] if images else "")
 
     interact = raw.get("interact_info") if isinstance(raw.get("interact_info"), dict) else {}
     counts = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
     like_count = _safe_int(
+        raw.get("like_count") if raw.get("like_count") is not None else
         raw.get("likes") if raw.get("likes") is not None else
         raw.get("liked_count") if raw.get("liked_count") is not None else
         interact.get("liked_count") if interact.get("liked_count") is not None else
         counts.get("likes")
     )
     collect_count = _safe_int(
+        raw.get("collect_count") if raw.get("collect_count") is not None else
         raw.get("saves") if raw.get("saves") is not None else
         raw.get("collected_count") if raw.get("collected_count") is not None else
         interact.get("collected_count") if interact.get("collected_count") is not None else
@@ -670,13 +715,15 @@ def _normalize_xhs_note(
     share_info = raw.get("share_info") if isinstance(raw.get("share_info"), dict) else {}
     share_url = fallback_share_url or str(share_info.get("link") or "").strip()
     publish_time = format_timestamp(
-        raw.get("time")
+        raw.get("posted_at")
+        or raw.get("time")
         or raw.get("publish_time")
         or raw.get("published_at")
         or raw.get("create_time")
         or raw.get("last_update_time")
     )
-    ip_location = strip_html(raw.get("ip_location") or "")
+    raw_loc = strip_html(raw.get("ip_location") or "") if raw.get("ip_location") is not None else ""
+    ip_location = "" if raw_loc.lower() == "none" else raw_loc
     tags = _extract_tags(raw, body)
 
     return {
@@ -721,7 +768,9 @@ def _extract_note_items(output: Any) -> list[dict[str, Any]]:
             arr = data.get(key)
             if isinstance(arr, list):
                 return [x for x in arr if isinstance(x, dict)]
-        if any(k in data for k in ("note_id", "id", "note", "note_card", "desc", "body")):
+            if isinstance(arr, dict) and any(k in arr for k in ("note_id", "id", "note", "note_card", "text", "desc", "body")):
+                return [arr]
+        if any(k in data for k in ("note_id", "id", "note", "note_card", "text", "desc", "body")):
             return [data]
     return []
 
@@ -755,8 +804,8 @@ def _extract_user_items(output: Any) -> list[dict[str, Any]]:
             "nickname": nick,
             "red_id": str(u.get("red_id") or u.get("redId") or "").strip(),
             "signature": strip_html(u.get("desc") or u.get("signature") or u.get("sub_title") or ""),
-            "avatar_url": str(u.get("avatar") or u.get("image") or u.get("images") or "").strip(),
-            "followers": _safe_int(u.get("fans") or u.get("followers") or u.get("follower_count")),
+            "avatar_url": str(u.get("avatar_url") or u.get("avatar") or u.get("image") or u.get("images") or "").strip(),
+            "followers": _safe_int(u.get("follower_count") or u.get("fans") or u.get("followers")),
         })
     return users
 
