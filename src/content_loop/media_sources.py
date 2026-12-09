@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -1623,7 +1624,8 @@ def sync_bilibili_space_source(
     content_items: list[dict[str, Any]] = []
     synced_bvids: list[str] = []
 
-    subtitle_probe_limit = max(0, int(options.get("max_subtitle_items", 5)))
+    subtitle_probe_limit = max(0, int(options.get("max_subtitle_items", 2)))
+    subtitle_deadline = time.monotonic() + float(options.get("max_subtitle_seconds", 50.0))
     existing_by_id: dict[str, dict[str, Any]] = {}
     pool_file = Path(content_items_path) if content_items_path is not None else None
     if pool_file is not None and pool_file.is_file():
@@ -1660,7 +1662,11 @@ def sync_bilibili_space_source(
             synced_bvids.append(bvid)
             continue
 
-        should_probe_detail = (not direct_rate_limited) and (subtitle_probes_used < subtitle_probe_limit)
+        should_probe_detail = (
+            (not direct_rate_limited)
+            and (subtitle_probes_used < subtitle_probe_limit)
+            and (time.monotonic() < subtitle_deadline)
+        )
         if should_probe_detail:
             subtitle_probes_used += 1
 
