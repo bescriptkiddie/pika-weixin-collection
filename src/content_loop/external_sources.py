@@ -482,6 +482,7 @@ def sync_external_sources(
     reference_results: list[dict[str, Any]] = []
     errors: list[str] = []
     skipped = 0
+    config_dirty = False
     content_pool_path = content_items_path or (DATA_DIR / "content_items.jsonl")
 
     for source in sources:
@@ -498,6 +499,12 @@ def sync_external_sources(
                     export_root=export_root,
                     content_items_path=content_pool_path,
                 )
+                resolved_author = str(result.get("space_author") or "").strip()
+                mid = str(result.get("space_mid") or "").strip()
+                current_name = str(source.get("name") or "").strip()
+                if resolved_author and current_name in {"", f"B站空间 {mid}"}:
+                    source["name"] = resolved_author
+                    config_dirty = True
             elif source_type == "bilibili_video":
                 result = sync_bilibili_video_source(source, export_root=export_root)
             elif source_type == "podcast_feed":
@@ -517,6 +524,29 @@ def sync_external_sources(
             reference_results.append(
                 normalize_github_connector_references(source, content_items_path=content_pool_path)
             )
+
+    if config_dirty and not configs.get("using_example"):
+        cfg_file = Path(configs["path"])
+        if cfg_file.is_file():
+            try:
+                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("sources"), list):
+                    name_by_id = {
+                        str(s.get("id")): str(s.get("name"))
+                        for s in all_sources
+                        if isinstance(s, dict) and s.get("id") and s.get("name")
+                    }
+                    changed = False
+                    for entry in raw_cfg["sources"]:
+                        if isinstance(entry, dict) and str(entry.get("id")) in name_by_id:
+                            new_name = name_by_id[str(entry.get("id"))]
+                            if entry.get("name") != new_name:
+                                entry["name"] = new_name
+                                changed = True
+                    if changed:
+                        cfg_file.write_text(json.dumps(raw_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
 
     if imported_items:
         upsert_result = upsert_content_items(imported_items, path=content_pool_path)

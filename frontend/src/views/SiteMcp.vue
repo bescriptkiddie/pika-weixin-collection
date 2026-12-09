@@ -58,6 +58,7 @@ const capabilityList = [
   { name: 'get_xhs_note_detail', desc: '粘贴小红书手机分享口令 xhslink.com/... 或网页链接，提取完整正文、高清图集、标签与热门评论' },
   { name: 'get_xhs_hot_trends', desc: '免费获取第三方公开聚合的小红书热搜榜快照（默认 TOP20，支持按关键词过滤）' },
   { name: 'list_external_sources', desc: '查看当前工作区已配置的外部信源（B站空间/视频、GitHub 仓库、播客与文章 RSS）' },
+  { name: 'list_external_items', desc: '在已同步的 B站视频口播稿、播客单集、GitHub 文档与 RSS 内容池中免费检索与调取全文' },
   { name: 'collect_external_source', desc: '发送 B站 UP 主空间、B站视频、GitHub 仓库或播客/文章 RSS 链接，自动识别并同步入库' },
   { name: 'sync_external_sources', desc: '一键刷新同步工作区内已启用的全部或指定外部信源' },
 ]

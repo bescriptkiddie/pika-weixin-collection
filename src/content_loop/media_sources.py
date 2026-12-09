@@ -1732,6 +1732,7 @@ def sync_bilibili_space_source(
         "errors": errors,
         "fetch_mode": ",".join(listing.get("fetch_modes") or []) or "bilibili_space",
         "space_mid": mid,
+        "space_author": space_author,
         "space_video_total": listing.get("space_video_total") or 0,
         "archives_discovered": listing.get("archives_discovered") or len(archives),
         "synced_bvids": synced_bvids,

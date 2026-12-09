@@ -154,6 +154,7 @@ class McpServerTest(unittest.TestCase):
                 "search_channels_videos",
                 "get_channels_video_detail",
                 "list_external_sources",
+                "list_external_items",
                 "collect_external_source",
                 "sync_external_sources",
                 "list_xhs_notes",
@@ -247,15 +248,69 @@ class McpServerTest(unittest.TestCase):
             })
             fake = {
                 "sources_selected": 1, "sources_synced": 1, "sources_skipped": 0,
-                "items_synced": 3, "errors": [], "source_results": [{"id": "x"}],
+                "items_synced": 3, "errors": [], "source_results": [{"source_id": "x"}],
             }
             with patch("src.content_loop.sync_external_sources", return_value=fake), \
-                 patch("mcp_server._synced_items_preview", return_value=[{"title": "条目"}]):
+                 patch("mcp_server._synced_items_preview", return_value=[{"title": "条目"}]) as mocked_preview:
                 res = self.rpc("tools/call", {"name": "sync_external_sources", "arguments": {}}).json()["result"]
+            mocked_preview.assert_called_once_with(["x"], False)
             self.assertFalse(res["isError"])
             self.assertEqual(res["structuredContent"]["items_synced"], 3)
             self.assertEqual(res["structuredContent"]["sources_synced"], 1)
             self.assertEqual(len(res["structuredContent"]["items"]), 1)
+
+    def test_list_external_items_filters_transcripts_and_keywords(self):
+        fake_items = [
+            {
+                "id": "bilibili_video:BV1SVkHzwEPF",
+                "source_id": "bilibili-space-520819684",
+                "source_type": "bilibili_video",
+                "source_name": "B站 / 小Lin说",
+                "title": "一口气了解关税大战底层逻辑",
+                "author": "小Lin说",
+                "summary": "拆解宏观贸易与汇率传导。",
+                "content_markdown": "# 一口气了解关税大战底层逻辑\n\n## 视频口播转写 / 字幕文本\n\n- [00:00] 哈喽大家好，我是小Lin。",
+                "tags": ["B站", "宏观经济"],
+                "metadata": {"bvid": "BV1SVkHzwEPF", "transcript_source": "bilibili_subtitle_monid:ai-zh"},
+            },
+            {
+                "id": "bilibili_video:BV1FCps68EGf",
+                "source_id": "bilibili-space-520819684",
+                "source_type": "bilibili_video",
+                "source_name": "B站 / 小Lin说",
+                "title": "美联储降息意味着什么",
+                "author": "小Lin说",
+                "summary": "利率周期科普。",
+                "content_markdown": "# 美联储降息意味着什么\n\n## 视频简介\n\n利率周期科普。",
+                "tags": ["B站"],
+                "metadata": {"bvid": "BV1FCps68EGf", "transcript_source": ""},
+            },
+        ]
+        with patch("src.content_loop.list_content_items", return_value=fake_items):
+            all_res = self.rpc(
+                "tools/call",
+                {"name": "list_external_items", "arguments": {"source_id": "bilibili-space-520819684"}},
+            ).json()["result"]
+            self.assertFalse(all_res["isError"])
+            self.assertEqual(all_res["structuredContent"]["total"], 2)
+            self.assertEqual(all_res["structuredContent"]["with_transcript_count"], 1)
+            self.assertNotIn("content_markdown", all_res["structuredContent"]["items"][0])
+
+            trans_res = self.rpc(
+                "tools/call",
+                {
+                    "name": "list_external_items",
+                    "arguments": {
+                        "source_id": "bilibili-space-520819684",
+                        "has_transcript_only": True,
+                        "include_content": True,
+                        "query": "我是小Lin",
+                    },
+                },
+            ).json()["result"]
+            self.assertFalse(trans_res["isError"])
+            self.assertEqual(trans_res["structuredContent"]["total"], 1)
+            self.assertIn("我是小Lin", trans_res["structuredContent"]["items"][0]["content_markdown"])
 
     def test_fetch_url_search_get_and_list_accounts_across_both_stores(self):
         target_url = "https://mp.weixin.qq.com/s/TestPublicArticle99"

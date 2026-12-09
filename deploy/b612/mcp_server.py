@@ -54,8 +54,8 @@ SERVER_INSTRUCTIONS = (
     "3) 小红书数据：先用 list_xhs_notes 查本地已存小红书笔记（0 费用）；需要抓取某位小红书博主主页最新笔记时调用 collect_xhs_creator；"
     "需要按主题关键词搜小红书笔记时调用 search_xhs_notes；给定小红书手机分享口令（xhslink.com/...）、网页链接或 note_id 读取全文/原图/热门评论时调用 get_xhs_note_detail；"
     "查看当前小红书热搜趋势词（0 费用公开快照）时调用 get_xhs_hot_trends；"
-    "4) 外部信源（B站空间 / B站视频 / GitHub 仓库 / 播客 RSS / 通用 RSS）：先用 list_external_sources 查已配置信源；"
-    "拿到链接时直接调用 collect_external_source，它会自动识别类型、登记配置并同步到统一内容池；"
+    "4) 外部信源（B站空间 / B站视频 / GitHub 仓库 / 播客 RSS / 通用 RSS）：先用 list_external_sources 查已配置信源，用 list_external_items 免费检索已入库的 B站视频口播稿、播客、GitHub 文档与 RSS 全文；"
+    "拿到新链接时直接调用 collect_external_source，它会自动识别类型、登记配置并同步到统一内容池；"
     "需要重跑已有信源时调用 sync_external_sources。"
 )
 
@@ -324,6 +324,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_external_items",
+        "description": "在当前工作区统一内容池中免费检索已同步的外部信源条目（B站视频与口播字幕稿、播客单集、GitHub 文档/Releases、RSS 文章）。支持按信源 ID、类型、关键词或「仅看已有口播字幕」筛选，0 费用即时返回。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {
+                    "type": "string",
+                    "description": "按信源 ID 过滤（例如 bilibili-space-520819684，可选）。",
+                },
+                "source_type": {
+                    "type": "string",
+                    "enum": ["all", "bilibili_video", "podcast_episode", "github_repo", "wechat_article", "web_article"],
+                    "description": "按条目类型过滤（默认 all）。",
+                    "default": "all",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "关键词检索（匹配标题、正文/口播稿、UP主/作者与标签，可选）。",
+                },
+                "has_transcript_only": {
+                    "type": "boolean",
+                    "description": "是否仅返回已提取完整口播字幕/转写文本的音视频条目（默认 false）。",
+                    "default": False,
+                },
+                "include_content": {
+                    "type": "boolean",
+                    "description": "是否返回完整 Markdown 正文/口播字幕全文（默认 false，返回摘要与元数据）。",
+                    "default": False,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回条数（1-100，默认 20）。",
+                    "default": 20,
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -1751,6 +1792,11 @@ def _run_collect_external_source(args: dict[str, Any]) -> dict[str, Any]:
             source_ids=[str(source["id"])],
             use_example=False,
         )
+        for sr in sync_result.get("source_results") or []:
+            if isinstance(sr, dict) and sr.get("space_author"):
+                placeholder = f"B站空间 {sr.get('space_mid') or ''}".strip()
+                if str(source.get("name") or "").strip() in {"", placeholder}:
+                    source = {**source, "name": str(sr["space_author"]).strip()}
         if include_content or sync_result.get("items_synced"):
             items = _synced_items_preview([str(source["id"])], include_content)
 
@@ -1803,7 +1849,9 @@ def _run_sync_external_sources(args: dict[str, Any]) -> dict[str, Any]:
 
     selected = [source_id] if source_id else None
     sync_result = run_sync(source_ids=selected, use_example=False)
-    synced_ids = [str(item.get("id") or "") for item in sync_result.get("source_results", [])]
+    synced_ids = [str(item.get("source_id") or item.get("id") or "") for item in sync_result.get("source_results", [])]
+    if not any(synced_ids) and selected:
+        synced_ids = [str(s) for s in selected if s]
     items = _synced_items_preview(synced_ids, include_content) if sync_result.get("items_synced") else []
 
     payload = {
@@ -1821,6 +1869,69 @@ def _run_sync_external_sources(args: dict[str, Any]) -> dict[str, Any]:
     )
     if payload["sources_selected"] == 0:
         summary = "当前工作区没有已启用的外部信源可同步。可先调用 collect_external_source 添加信源。"
+    return _tool_result(payload, summary)
+
+
+def _run_list_external_items(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"source_id", "source_type", "query", "has_transcript_only", "include_content", "limit"}
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    source_id = _expect_optional_str(args, "source_id", 200)
+    source_type = _expect_optional_str(args, "source_type", 40) or "all"
+    if source_type not in {"all", "bilibili_video", "podcast_episode", "github_repo", "wechat_article", "web_article"}:
+        raise _ToolInputError(f"参数 source_type 无效：{source_type}")
+    query = _expect_optional_str(args, "query", 200)
+    has_transcript_only = _expect_bool(args, "has_transcript_only", False)
+    include_content = _expect_bool(args, "include_content", False)
+    limit = _expect_int(args, "limit", 20, 1, 100) or 20
+
+    from src.content_loop import list_content_items
+
+    rows = list_content_items(limit=1000, include_content=True)
+    terms = [t.casefold() for t in query.split() if t.strip()]
+    matched: list[dict[str, Any]] = []
+    transcript_count = 0
+    for row in rows:
+        sid = str(row.get("source_id") or "")
+        stype = str(row.get("source_type") or "")
+        if source_id and sid != source_id:
+            continue
+        if source_type != "all" and stype != source_type:
+            continue
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        t_src = str(meta.get("transcript_source") or "")
+        if has_transcript_only and not t_src:
+            continue
+        if terms:
+            hay = "\n".join([
+                str(row.get("title") or ""),
+                str(row.get("summary") or ""),
+                str(row.get("content_markdown") or ""),
+                str(row.get("source_name") or ""),
+                str(row.get("author") or ""),
+                " ".join(str(t) for t in (row.get("tags") or [])),
+            ]).casefold()
+            if not all(term in hay for term in terms):
+                continue
+        if t_src:
+            transcript_count += 1
+        view = dict(row)
+        if not include_content:
+            view.pop("content_markdown", None)
+        matched.append(view)
+
+    sliced = matched[:limit]
+    payload = {
+        "total": len(matched),
+        "with_transcript_count": transcript_count,
+        "returned": len(sliced),
+        "items": sliced,
+    }
+    summary = (
+        f"外部信源内容池共匹配 {len(matched)} 条（其中 {transcript_count} 条含完整口播字幕），本次返回 {len(sliced)} 条。"
+        if matched
+        else "当前工作区未找到匹配的外部信源条目。"
+    )
     return _tool_result(payload, summary)
 
 
@@ -1963,6 +2074,7 @@ TOOL_HANDLERS = {
     "search_channels_videos": _run_search_channels_videos,
     "get_channels_video_detail": _run_get_channels_video_detail,
     "list_external_sources": _run_list_external_sources,
+    "list_external_items": _run_list_external_items,
     "collect_external_source": _run_collect_external_source,
     "sync_external_sources": _run_sync_external_sources,
     "list_xhs_notes": _run_list_xhs_notes,
