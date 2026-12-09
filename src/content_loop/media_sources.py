@@ -1616,6 +1616,7 @@ def sync_bilibili_space_source(
 ) -> dict[str, Any]:
     session = session or _session()
     options = source.get("options") if isinstance(source.get("options"), dict) else {}
+    sync_started_at = time.monotonic()
     listing = list_bilibili_space_videos(source, session=session)
     mid = str(listing.get("mid") or extract_bilibili_mid(source.get("url") or ""))
     space_author = str(listing.get("space_author") or "").strip()
@@ -1624,8 +1625,8 @@ def sync_bilibili_space_source(
     content_items: list[dict[str, Any]] = []
     synced_bvids: list[str] = []
 
-    subtitle_probe_limit = max(0, int(options.get("max_subtitle_items", 2)))
-    subtitle_deadline = time.monotonic() + float(options.get("max_subtitle_seconds", 50.0))
+    subtitle_probe_limit = max(0, int(options.get("max_subtitle_items", 1)))
+    subtitle_deadline = sync_started_at + float(options.get("max_subtitle_seconds", 36.0))
     existing_by_id: dict[str, dict[str, Any]] = {}
     pool_file = Path(content_items_path) if content_items_path is not None else None
     if pool_file is not None and pool_file.is_file():
