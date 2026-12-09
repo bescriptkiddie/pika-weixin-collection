@@ -16,9 +16,11 @@ from urllib.parse import urlparse
 import requests
 
 from .store import (
+    CONTENT_ITEMS_FILE,
     DATA_DIR,
     content_hash,
     now_local_iso,
+    read_jsonl,
     safe_slug,
     summary_from_text,
 )
@@ -660,6 +662,23 @@ def _fetch_bilibili_space_series_archives(
     return _dedupe_bilibili_archives(archives)[:max_items]
 
 
+def _monid_bili_bridge() -> Any | None:
+    """Return the sanctioned Monid Bilibili helper when running in B612 with an active workspace key."""
+    try:
+        import bili_media  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        return bili_media if bili_media.bilibili_monid_available() else None
+    except Exception:
+        return None
+
+
+def _is_bilibili_rate_limit_error(exc: BaseException) -> bool:
+    msg = str(exc)
+    return "412" in msg or "429" in msg or "请求过于频繁" in msg or "-799" in msg
+
+
 def list_bilibili_space_videos(
     source: dict[str, Any],
     *,
@@ -673,12 +692,18 @@ def list_bilibili_space_videos(
     errors: list[str] = []
     fetch_modes: list[str] = []
     total = 0
+    space_author = ""
     archives: list[dict[str, Any]] = []
+
+    bridge = _monid_bili_bridge()
+    direct_412 = False
 
     try:
         total = _fetch_bilibili_space_total(session, mid)
     except Exception as exc:  # noqa: BLE001 - keep partial sync visible
         errors.append(f"空间视频总数读取失败：{exc}")
+        if _is_bilibili_rate_limit_error(exc):
+            direct_412 = True
 
     preloaded_archives = _preloaded_bilibili_archives(source, mid)
     if preloaded_archives:
@@ -686,7 +711,7 @@ def list_bilibili_space_videos(
         archives.extend(preloaded_archives)
 
     expected_total = min(max_items, total or len(preloaded_archives) or max_items)
-    if len(_dedupe_bilibili_archives(archives)) < expected_total:
+    if len(_dedupe_bilibili_archives(archives)) < expected_total and not (direct_412 and bridge is not None):
         try:
             arc_archives, arc_total = _fetch_bilibili_space_arc_archives(session, mid, max_items=max_items)
             if arc_total:
@@ -696,9 +721,11 @@ def list_bilibili_space_videos(
                 archives.extend(arc_archives)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"空间视频列表接口受限：{exc}")
+            if _is_bilibili_rate_limit_error(exc):
+                direct_412 = True
 
     expected_total = min(max_items, total or len(preloaded_archives) or max_items)
-    if len(_dedupe_bilibili_archives(archives)) < expected_total:
+    if len(_dedupe_bilibili_archives(archives)) < expected_total and not (direct_412 and bridge is not None):
         try:
             series_archives = _fetch_bilibili_space_series_archives(session, mid, max_items=max_items)
             if series_archives:
@@ -707,14 +734,31 @@ def list_bilibili_space_videos(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"合集/列表兜底读取失败：{exc}")
 
+    # Sanctioned commercial fallback via Monid/TikHub ($0.001 PER_CALL per 50 videos) when direct Bilibili API is gated
+    expected_total = min(max_items, total or len(preloaded_archives) or max_items)
+    if len(_dedupe_bilibili_archives(archives)) < expected_total and bridge is not None:
+        monid_res = bridge.fetch_space_videos_via_monid(mid, max_items=max_items)
+        if monid_res.get("ok") and monid_res.get("archives"):
+            fetch_modes.append("monid_tikhub_space")
+            archives.extend(monid_res["archives"])
+            total = max(total, int(monid_res.get("total") or 0))
+            space_author = str(monid_res.get("author") or "").strip()
+            errors = [
+                err for err in errors
+                if not err.startswith(("空间视频列表接口受限：", "空间视频总数读取失败：", "合集/列表兜底读取失败："))
+            ]
+        elif monid_res.get("reason"):
+            errors.append(f"商业通道空间列表补充未完成：{monid_res['reason']}")
+
     archives = _dedupe_bilibili_archives(archives)[:max_items]
-    if total and len(archives) < min(total, max_items):
+    if total and len(archives) < min(total, max_items) and "monid_tikhub_space" not in fetch_modes:
         errors.append(
             f"当前公开接口只发现 {len(archives)}/{min(total, max_items)} 个视频；完整列表需要登录态 Cookie 或通过 B 站验证码后再同步。"
         )
 
     return {
         "mid": mid,
+        "space_author": space_author,
         "space_video_total": total,
         "archives": archives,
         "archives_discovered": len(archives),
@@ -724,21 +768,43 @@ def list_bilibili_space_videos(
     }
 
 
+def _metadata_from_archive_hint(bvid: str, hint: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "bvid": bvid,
+        "aid": hint.get("aid") or 0,
+        "cid": hint.get("cid") or 0,
+        "title": str(hint.get("title") or bvid),
+        "desc": str(hint.get("desc") or ""),
+        "pubdate": hint.get("pubdate") or 0,
+        "duration": hint.get("duration") or 0,
+        "pic": str(hint.get("cover") or ""),
+        "owner": {"name": str(hint.get("author") or "")},
+    }
+
+
 def _fetch_bilibili_metadata(session: requests.Session, bvid: str) -> dict[str, Any]:
-    payload = _get_json(
-        session,
-        f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
-        headers=_bilibili_headers(bvid),
-    )
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, dict):
-        raise MediaSourceImportError(f"无法获取 B 站视频信息：{bvid}")
-    pages = data.get("pages") if isinstance(data.get("pages"), list) else []
-    cid = data.get("cid") or (pages[0].get("cid") if pages and isinstance(pages[0], dict) else "")
-    if not cid:
-        raise MediaSourceImportError(f"无法获取 B 站视频 cid：{bvid}")
-    data["cid"] = cid
-    return data
+    try:
+        payload = _get_json(
+            session,
+            f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
+            headers=_bilibili_headers(bvid),
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise MediaSourceImportError(f"无法获取 B 站视频信息：{bvid}")
+        pages = data.get("pages") if isinstance(data.get("pages"), list) else []
+        cid = data.get("cid") or (pages[0].get("cid") if pages and isinstance(pages[0], dict) else "")
+        if not cid:
+            raise MediaSourceImportError(f"无法获取 B 站视频 cid：{bvid}")
+        data["cid"] = cid
+        return data
+    except (requests.RequestException, MediaSourceImportError):
+        bridge = _monid_bili_bridge()
+        if bridge is not None:
+            fallback = bridge.fetch_video_metadata_via_monid(bvid)
+            if isinstance(fallback, dict) and (fallback.get("title") or fallback.get("bvid")):
+                return fallback
+        raise
 
 
 def _fetch_bilibili_subtitles(session: requests.Session, metadata: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str, str]:
@@ -769,6 +835,9 @@ def _fetch_bilibili_subtitles(session: requests.Session, metadata: dict[str, Any
             break
 
     if not isinstance(subtitles, list) or not subtitles:
+        bridge = _monid_bili_bridge()
+        if bridge is not None and bvid:
+            return bridge.fetch_subtitles_via_monid(bvid)
         return "", [], "", ""
 
     first = next((item for item in subtitles if isinstance(item, dict) and item.get("subtitle_url")), None)
@@ -1296,20 +1365,41 @@ def sync_bilibili_video_source(
     bvid = extract_bilibili_bvid(url)
     fetched_at = now_local_iso()
     options = source.get("options") if isinstance(source.get("options"), dict) else {}
-    metadata = _fetch_bilibili_metadata(session, bvid)
+    archive_hint = source.get("_archive_hint") if isinstance(source.get("_archive_hint"), dict) else None
+    skip_remote_detail = bool(source.get("_skip_remote_detail", False))
+
+    hit_direct_rate_limit = False
+    if archive_hint and (skip_remote_detail or archive_hint.get("fetch_mode") == "monid_tikhub_space"):
+        metadata = _metadata_from_archive_hint(bvid, archive_hint)
+    else:
+        try:
+            metadata = _fetch_bilibili_metadata(session, bvid)
+        except Exception as exc:
+            if _is_bilibili_rate_limit_error(exc):
+                hit_direct_rate_limit = True
+            if archive_hint and archive_hint.get("title"):
+                metadata = _metadata_from_archive_hint(bvid, archive_hint)
+            else:
+                raise
     title = str(metadata.get("title") or bvid)
     owner = metadata.get("owner") if isinstance(metadata.get("owner"), dict) else {}
     published_at = _timestamp_to_iso(metadata.get("pubdate"))
     video_url = f"https://www.bilibili.com/video/{bvid}/"
 
     export_root_path = Path(export_root)
-    download_subtitles = bool(options.get("download_subtitles", True))
+    download_subtitles = bool(options.get("download_subtitles", True)) and not skip_remote_detail and not hit_direct_rate_limit
     write_transcript_markdown = bool(options.get("write_transcript_markdown", True))
-    download_danmaku = bool(options.get("download_danmaku", False))
+    download_danmaku = bool(options.get("download_danmaku", False)) and not skip_remote_detail
     refresh_danmaku = bool(options.get("refresh_danmaku", False))
-    transcript, segments, subtitle_url, raw_subtitle_text = _fetch_bilibili_subtitles(session, metadata)
-    transcript_source = "official_subtitle" if transcript else ""
-    transcribe_enabled = bool(options.get("transcribe", True))
+    if download_subtitles:
+        transcript, segments, subtitle_url, raw_subtitle_text = _fetch_bilibili_subtitles(session, metadata)
+    else:
+        transcript, segments, subtitle_url, raw_subtitle_text = "", [], "", ""
+    if transcript:
+        transcript_source = "monid_bilibili_subtitle" if subtitle_url.startswith("monid://") else "official_subtitle"
+    else:
+        transcript_source = ""
+    transcribe_enabled = bool(options.get("transcribe", True)) and not skip_remote_detail
     asr_result: dict[str, Any] | None = None
     audio_path = ""
     raw_subtitle_file = ""
@@ -1507,6 +1597,7 @@ def sync_bilibili_video_source(
         "content_items": [item],
         "errors": errors,
         "fetch_mode": "bilibili_api",
+        "rate_limited": hit_direct_rate_limit,
         "transcript_source": transcript_source,
         "snapshot_raw_sources": bool(options.get("snapshot_raw_sources", False)),
         "raw_sources_dir": str(Path(export_root) / RAW_BILIBILI_ROOT / safe_slug(source["id"], "source"))
@@ -1520,15 +1611,36 @@ def sync_bilibili_space_source(
     *,
     session: requests.Session | None = None,
     export_root: str | Path = DEFAULT_EXPORT_ROOT,
+    content_items_path: str | Path | None = None,
 ) -> dict[str, Any]:
     session = session or _session()
     options = source.get("options") if isinstance(source.get("options"), dict) else {}
     listing = list_bilibili_space_videos(source, session=session)
     mid = str(listing.get("mid") or extract_bilibili_mid(source.get("url") or ""))
+    space_author = str(listing.get("space_author") or "").strip()
     archives = listing.get("archives") if isinstance(listing.get("archives"), list) else []
     errors = list(listing.get("errors") or [])
     content_items: list[dict[str, Any]] = []
     synced_bvids: list[str] = []
+
+    subtitle_probe_limit = max(0, int(options.get("max_subtitle_items", 5)))
+    existing_by_id: dict[str, dict[str, Any]] = {}
+    pool_file = Path(content_items_path) if content_items_path is not None else None
+    if pool_file is not None and pool_file.is_file():
+        for row in read_jsonl(pool_file):
+            rid = str(row.get("id") or "")
+            if rid.startswith("bilibili_video:"):
+                existing_by_id[rid] = row
+
+    raw_name = str(source.get("name") or "").strip()
+    display_space_name = (
+        space_author
+        if (space_author and (not raw_name or raw_name == f"B站空间 {mid}"))
+        else (raw_name or source["id"])
+    )
+
+    subtitle_probes_used = 0
+    direct_rate_limited = False
 
     for archive in archives:
         if not isinstance(archive, dict):
@@ -1536,22 +1648,55 @@ def sync_bilibili_space_source(
         bvid = str(archive.get("bvid") or "").strip()
         if not bvid:
             continue
-        video_source = {
+
+        existing_item = existing_by_id.get(f"bilibili_video:{bvid}")
+        existing_meta = (existing_item or {}).get("metadata") if isinstance((existing_item or {}).get("metadata"), dict) else {}
+        if existing_item and existing_meta.get("transcript_source"):
+            reused = dict(existing_item)
+            reused["source_id"] = source["id"]
+            reused["source_name"] = f"B站 / {display_space_name}"
+            reused["tags"] = options.get("tags", reused.get("tags", []))
+            content_items.append(reused)
+            synced_bvids.append(bvid)
+            continue
+
+        should_probe_detail = (not direct_rate_limited) and (subtitle_probes_used < subtitle_probe_limit)
+        if should_probe_detail:
+            subtitle_probes_used += 1
+
+        video_source: dict[str, Any] = {
             **source,
             "type": "bilibili_video",
             "url": f"https://www.bilibili.com/video/{bvid}/",
             "options": options,
         }
+        if archive.get("title"):
+            video_source["_archive_hint"] = archive
+            if not should_probe_detail:
+                video_source["_skip_remote_detail"] = True
+
         try:
             result = sync_bilibili_video_source(video_source, session=session, export_root=export_root)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{bvid} 同步失败：{exc}")
-            continue
+            if _is_bilibili_rate_limit_error(exc):
+                direct_rate_limited = True
+                if archive.get("title"):
+                    fallback_vs = {**video_source, "_archive_hint": archive, "_skip_remote_detail": True}
+                    result = sync_bilibili_video_source(fallback_vs, session=session, export_root=export_root)
+                    errors.append(f"B 站公开详情接口触发频率保护（{bvid}），后续条目已自动改用空间摘要归档。")
+                else:
+                    errors.append(f"{bvid} 同步失败：{exc}")
+                    continue
+            else:
+                errors.append(f"{bvid} 同步失败：{exc}")
+                continue
+        if result.get("rate_limited"):
+            direct_rate_limited = True
         errors.extend(result.get("errors") or [])
         items = result.get("content_items") if isinstance(result.get("content_items"), list) else []
         for item in items:
             item["source_id"] = source["id"]
-            item["source_name"] = f"B站 / {source.get('name') or source['id']}"
+            item["source_name"] = f"B站 / {display_space_name}"
             item["tags"] = options.get("tags", item.get("tags", []))
             metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
             item["metadata"] = {

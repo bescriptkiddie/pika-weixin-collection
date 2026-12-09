@@ -493,7 +493,11 @@ def sync_external_sources(
             if source_type == "github_repo":
                 result = sync_github_repo_source(source, export_root=export_root)
             elif source_type == "bilibili_space":
-                result = sync_bilibili_space_source(source, export_root=export_root)
+                result = sync_bilibili_space_source(
+                    source,
+                    export_root=export_root,
+                    content_items_path=content_pool_path,
+                )
             elif source_type == "bilibili_video":
                 result = sync_bilibili_video_source(source, export_root=export_root)
             elif source_type == "podcast_feed":
