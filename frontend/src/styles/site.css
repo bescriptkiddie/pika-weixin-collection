@@ -1,3 +1,86 @@
+/* ── MCP Portal Design Tokens (Linear / Vercel Minimal Light & Dark) ─────── */
+:root {
+  --mcp-bg: #fafafa;
+  --mcp-surface: #ffffff;
+  --mcp-surface-subtle: #fafafa;
+  --mcp-surface-muted: #f4f4f5;
+  --mcp-header-bg: rgba(250, 250, 250, 0.84);
+  --mcp-border: rgba(24, 24, 27, 0.085);
+  --mcp-border-strong: rgba(24, 24, 27, 0.16);
+  --mcp-ink: #09090b;
+  --mcp-ink-2: #3f3f46;
+  --mcp-muted: #71717a;
+  --mcp-primary: #18181b;
+  --mcp-primary-ink: #fafafa;
+  --mcp-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 10px 28px -18px rgba(0, 0, 0, 0.08);
+  --mcp-ambient:
+    radial-gradient(60% 60% at 50% 0%, rgba(24, 24, 27, 0.055) 0%, transparent 72%),
+    radial-gradient(35% 45% at 80% 10%, rgba(16, 185, 129, 0.05) 0%, transparent 70%);
+  --mcp-pill-live-bg: rgba(22, 163, 74, 0.09);
+  --mcp-pill-live-border: rgba(22, 163, 74, 0.2);
+  --mcp-pill-live-ink: #15803d;
+  --mcp-secret-bg: rgba(16, 185, 129, 0.06);
+  --mcp-secret-border: rgba(16, 185, 129, 0.35);
+  --mcp-secret-ink: #065f46;
+  --mcp-secret-code-bg: rgba(255, 255, 255, 0.9);
+  --mcp-ok-bg: rgba(16, 185, 129, 0.08);
+  --mcp-ok-border: rgba(16, 185, 129, 0.25);
+  --mcp-ok-ink: #047857;
+  --mcp-err-bg: rgba(239, 68, 68, 0.08);
+  --mcp-err-border: rgba(239, 68, 68, 0.24);
+  --mcp-err-ink: #b91c1c;
+  --mcp-hot-bg: rgba(225, 29, 72, 0.1);
+  --mcp-hot-ink: #be123c;
+  --mcp-hover-bg: rgba(24, 24, 27, 0.06);
+  --mcp-active-bg: #ffffff;
+  --mcp-focus-ring: rgba(24, 24, 27, 0.09);
+}
+
+html.dark {
+  --mcp-bg: #09090b;
+  --mcp-surface: #111113;
+  --mcp-surface-subtle: #18181b;
+  --mcp-surface-muted: #1e1e22;
+  --mcp-header-bg: rgba(9, 9, 11, 0.84);
+  --mcp-border: rgba(255, 255, 255, 0.09);
+  --mcp-border-strong: rgba(255, 255, 255, 0.18);
+  --mcp-ink: #fafafa;
+  --mcp-ink-2: #d4d4d8;
+  --mcp-muted: #a1a1aa;
+  --mcp-primary: #fafafa;
+  --mcp-primary-ink: #09090b;
+  --mcp-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -18px rgba(0, 0, 0, 0.6);
+  --mcp-ambient:
+    radial-gradient(60% 60% at 50% 0%, rgba(255, 255, 255, 0.065) 0%, transparent 72%),
+    radial-gradient(35% 45% at 80% 10%, rgba(16, 185, 129, 0.08) 0%, transparent 70%);
+  --mcp-pill-live-bg: rgba(34, 197, 94, 0.13);
+  --mcp-pill-live-border: rgba(74, 222, 128, 0.24);
+  --mcp-pill-live-ink: #4ade80;
+  --mcp-secret-bg: rgba(16, 185, 129, 0.1);
+  --mcp-secret-border: rgba(52, 211, 153, 0.32);
+  --mcp-secret-ink: #6ee7b7;
+  --mcp-secret-code-bg: rgba(9, 9, 11, 0.78);
+  --mcp-ok-bg: rgba(16, 185, 129, 0.11);
+  --mcp-ok-border: rgba(52, 211, 153, 0.28);
+  --mcp-ok-ink: #6ee7b7;
+  --mcp-err-bg: rgba(239, 68, 68, 0.12);
+  --mcp-err-border: rgba(248, 113, 113, 0.28);
+  --mcp-err-ink: #fca5a5;
+  --mcp-hot-bg: rgba(244, 63, 94, 0.16);
+  --mcp-hot-ink: #fda4af;
+  --mcp-hover-bg: rgba(255, 255, 255, 0.08);
+  --mcp-active-bg: #27272a;
+  --mcp-focus-ring: rgba(255, 255, 255, 0.14);
+}
+
+.mcp-portal-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--mcp-bg);
+  color: var(--mcp-ink);
+}
+
 .site-page { overflow: auto !important; min-height: 0; }
 .site-body, .site-login { color: var(--color-foreground); }
 .site-body { max-width: 900px; margin: 0 auto; padding: clamp(18px, 4vw, 48px); }

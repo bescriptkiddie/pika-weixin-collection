@@ -271,23 +271,20 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   align-items: center;
   gap: 5px;
   font-size: 13px;
-  color: #71717a;
+  color: var(--mcp-muted);
   text-decoration: none;
   margin-bottom: 10px;
 }
 
 .acct-back:hover {
-  color: #18181b;
-}
-
-:global(html.dark) .acct-back:hover {
-  color: #fafafa;
+  color: var(--mcp-ink);
 }
 
 .acct-head h1 {
   font-size: clamp(22px, 3vw, 28px);
   font-weight: 700;
   letter-spacing: -0.02em;
+  color: var(--mcp-ink);
 }
 
 .acct-banner {
@@ -300,31 +297,22 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
 }
 
 .acct-banner--error {
-  background: rgba(239, 68, 68, 0.08);
-  border: 1px solid rgba(239, 68, 68, 0.24);
-  color: #b91c1c;
+  background: var(--mcp-err-bg);
+  border: 1px solid var(--mcp-err-border);
+  color: var(--mcp-err-ink);
 }
-
-:global(html.dark) .acct-banner--error { color: #fca5a5; }
 
 .acct-banner--ok {
-  background: rgba(16, 185, 129, 0.08);
-  border: 1px solid rgba(16, 185, 129, 0.24);
-  color: #047857;
+  background: var(--mcp-ok-bg);
+  border: 1px solid var(--mcp-ok-border);
+  color: var(--mcp-ok-ink);
 }
-
-:global(html.dark) .acct-banner--ok { color: #6ee7b7; }
 
 .acct-card {
-  background: #ffffff;
-  border: 1px solid rgba(24, 24, 27, 0.08);
+  background: var(--mcp-surface);
+  border: 1px solid var(--mcp-border);
   border-radius: 16px;
   padding: clamp(18px, 3vw, 24px);
-}
-
-:global(html.dark) .acct-card {
-  background: #111113;
-  border-color: rgba(255, 255, 255, 0.085);
 }
 
 .acct-card-title {
@@ -333,6 +321,7 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   gap: 7px;
   font-size: 15.5px;
   font-weight: 650;
+  color: var(--mcp-ink);
 }
 
 .acct-row {
@@ -348,6 +337,7 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   align-items: center;
   gap: 8px;
   font-size: 15px;
+  color: var(--mcp-ink);
 }
 
 .acct-role-pill {
@@ -355,13 +345,8 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
-  background: #f4f4f5;
-  color: #52525b;
-}
-
-:global(html.dark) .acct-role-pill {
-  background: #27272a;
-  color: #d4d4d8;
+  background: var(--mcp-surface-muted);
+  color: var(--mcp-ink-2);
 }
 
 .acct-status-dot {
@@ -369,13 +354,13 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   font-weight: 500;
 }
 
-.acct-status-dot--on { color: #16a34a; }
-.acct-status-dot--off { color: #a1a1aa; }
+.acct-status-dot--on { color: #22c55e; }
+.acct-status-dot--off { color: var(--mcp-muted); }
 
 .acct-desc {
   margin-top: 4px;
   font-size: 13px;
-  color: #71717a;
+  color: var(--mcp-muted);
 }
 
 .acct-actions {
@@ -392,25 +377,17 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   height: 36px;
   padding: 0 13px;
   border-radius: 9px;
-  border: 1px solid rgba(24, 24, 27, 0.12);
+  border: 1px solid var(--mcp-border-strong);
   background: transparent;
-  color: #18181b;
+  color: var(--mcp-ink);
   font-size: 13px;
   font-weight: 550;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .acct-btn:hover:not(:disabled) {
-  background: #f4f4f5;
-}
-
-:global(html.dark) .acct-btn {
-  border-color: rgba(255, 255, 255, 0.14);
-  color: #fafafa;
-}
-
-:global(html.dark) .acct-btn:hover:not(:disabled) {
-  background: #27272a;
+  background: var(--mcp-hover-bg);
 }
 
 .acct-btn-primary {
@@ -421,17 +398,12 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   padding: 0 16px;
   border-radius: 9px;
   border: 0;
-  background: #18181b;
-  color: #fafafa;
+  background: var(--mcp-primary);
+  color: var(--mcp-primary-ink);
   font-size: 13.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-}
-
-:global(html.dark) .acct-btn-primary {
-  background: #fafafa;
-  color: #09090b;
 }
 
 .acct-btn:disabled,
@@ -443,15 +415,11 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
 .acct-form {
   margin-top: 16px;
   padding-top: 16px;
-  border-top: 1px solid rgba(24, 24, 27, 0.07);
+  border-top: 1px solid var(--mcp-border);
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 10px;
-}
-
-:global(html.dark) .acct-form {
-  border-top-color: rgba(255, 255, 255, 0.08);
 }
 
 .acct-field {
@@ -461,37 +429,27 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
   gap: 5px;
   font-size: 12.5px;
   font-weight: 550;
-  color: #52525b;
+  color: var(--mcp-muted);
 }
 
 .acct-field--grow {
   flex: 2 1 280px;
 }
 
-:global(html.dark) .acct-field {
-  color: #a1a1aa;
-}
-
 .acct-field input {
   height: 40px;
   padding: 0 12px;
   border-radius: 9px;
-  border: 1px solid rgba(24, 24, 27, 0.14);
-  background: #fafafa;
-  color: #18181b;
+  border: 1px solid var(--mcp-border-strong);
+  background: var(--mcp-surface-subtle);
+  color: var(--mcp-ink);
   font-size: 13.5px;
   outline: none;
 }
 
 .acct-field input:focus {
-  border-color: #18181b;
-  background: #ffffff;
-}
-
-:global(html.dark) .acct-field input {
-  background: #09090b;
-  border-color: rgba(255, 255, 255, 0.14);
-  color: #fafafa;
+  border-color: var(--mcp-ink);
+  background: var(--mcp-surface);
 }
 
 .acct-list {
@@ -504,12 +462,7 @@ onMounted(() => { if (viewer.value?.role === 'admin') void run(loadAdminState) }
 .acct-list-item {
   padding: 12px 14px;
   border-radius: 10px;
-  background: #fafafa;
-  border: 1px solid rgba(24, 24, 27, 0.06);
-}
-
-:global(html.dark) .acct-list-item {
-  background: #18181b;
-  border-color: rgba(255, 255, 255, 0.06);
+  background: var(--mcp-surface-subtle);
+  border: 1px solid var(--mcp-border);
 }
 </style>

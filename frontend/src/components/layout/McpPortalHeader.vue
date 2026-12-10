@@ -38,7 +38,7 @@ async function handleLogout() {
       <nav class="portal-nav" aria-label="主导航">
         <router-link
           to="/mcp"
-          class="portal-nav-link"
+          class="portal-nav-link portal-nav-link--guide"
           :class="{ 'portal-nav-link--active': route.path === '/mcp' }"
         >
           接入指南
@@ -58,7 +58,7 @@ async function handleLogout() {
           title="进入数据后台与高级管理"
         >
           <LayoutGrid class="h-3.5 w-3.5" />
-          <span class="hidden sm:inline">管理后台</span>
+          <span class="portal-admin-label">管理后台</span>
         </router-link>
 
         <span class="portal-divider" aria-hidden="true" />
@@ -86,39 +86,30 @@ async function handleLogout() {
   top: 0;
   z-index: 30;
   height: 58px;
-  border-bottom: 1px solid rgba(24, 24, 27, 0.08);
-  background: rgba(250, 250, 250, 0.82);
+  border-bottom: 1px solid var(--mcp-border);
+  background: var(--mcp-header-bg);
   backdrop-filter: blur(14px) saturate(160%);
   -webkit-backdrop-filter: blur(14px) saturate(160%);
-}
-
-:global(html.dark) .portal-header {
-  border-bottom-color: rgba(255, 255, 255, 0.08);
-  background: rgba(9, 9, 11, 0.82);
 }
 
 .portal-header-inner {
   max-width: 1040px;
   height: 100%;
   margin: 0 auto;
-  padding: 0 clamp(16px, 3vw, 28px);
+  padding: 0 clamp(14px, 3vw, 28px);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
 }
 
 .portal-brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   text-decoration: none;
-  color: #18181b;
+  color: var(--mcp-ink);
   min-width: 0;
-}
-
-:global(html.dark) .portal-brand {
-  color: #fafafa;
 }
 
 .portal-brand-mark {
@@ -128,15 +119,9 @@ async function handleLogout() {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: #18181b;
-  color: #fafafa;
+  background: var(--mcp-primary);
+  color: var(--mcp-primary-ink);
   flex-shrink: 0;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
-}
-
-:global(html.dark) .portal-brand-mark {
-  background: #fafafa;
-  color: #09090b;
 }
 
 .portal-brand-text {
@@ -154,16 +139,10 @@ async function handleLogout() {
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 500;
-  color: #15803d;
-  background: rgba(22, 163, 74, 0.09);
-  border: 1px solid rgba(22, 163, 74, 0.2);
+  color: var(--mcp-pill-live-ink);
+  background: var(--mcp-pill-live-bg);
+  border: 1px solid var(--mcp-pill-live-border);
   white-space: nowrap;
-}
-
-:global(html.dark) .portal-live-pill {
-  color: #4ade80;
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(74, 222, 128, 0.22);
 }
 
 .portal-live-dot {
@@ -178,6 +157,7 @@ async function handleLogout() {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .portal-nav-link {
@@ -188,50 +168,28 @@ async function handleLogout() {
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
-  color: #52525b;
+  color: var(--mcp-muted);
   text-decoration: none;
   transition: background-color 0.16s ease, color 0.16s ease;
   white-space: nowrap;
 }
 
 .portal-nav-link:hover {
-  background: rgba(24, 24, 27, 0.05);
-  color: #18181b;
+  background: var(--mcp-hover-bg);
+  color: var(--mcp-ink);
 }
 
 .portal-nav-link--active {
-  background: rgba(24, 24, 27, 0.07);
-  color: #18181b;
+  background: var(--mcp-hover-bg);
+  color: var(--mcp-ink);
   font-weight: 600;
-}
-
-.portal-nav-link--subtle {
-  color: #71717a;
-}
-
-:global(html.dark) .portal-nav-link {
-  color: #a1a1aa;
-}
-
-:global(html.dark) .portal-nav-link:hover {
-  background: rgba(255, 255, 255, 0.07);
-  color: #fafafa;
-}
-
-:global(html.dark) .portal-nav-link--active {
-  background: rgba(255, 255, 255, 0.1);
-  color: #fafafa;
 }
 
 .portal-divider {
   width: 1px;
   height: 16px;
   margin: 0 4px;
-  background: rgba(24, 24, 27, 0.1);
-}
-
-:global(html.dark) .portal-divider {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--mcp-border);
 }
 
 .portal-icon-btn {
@@ -243,28 +201,34 @@ async function handleLogout() {
   border-radius: 8px;
   border: 0;
   background: transparent;
-  color: #52525b;
+  color: var(--mcp-muted);
   cursor: pointer;
   transition: background-color 0.16s ease, color 0.16s ease;
 }
 
 .portal-icon-btn:hover {
-  background: rgba(24, 24, 27, 0.06);
-  color: #18181b;
-}
-
-:global(html.dark) .portal-icon-btn {
-  color: #a1a1aa;
-}
-
-:global(html.dark) .portal-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #fafafa;
+  background: var(--mcp-hover-bg);
+  color: var(--mcp-ink);
 }
 
 @media (max-width: 640px) {
-  .portal-live-pill {
+  .portal-live-pill,
+  .portal-nav-link--guide,
+  .portal-admin-label {
     display: none;
+  }
+  .portal-brand-text {
+    font-size: 14px;
+  }
+  .portal-nav {
+    gap: 2px;
+  }
+  .portal-nav-link {
+    padding: 5px 8px;
+    font-size: 12.5px;
+  }
+  .portal-divider {
+    margin: 0 2px;
   }
 }
 </style>

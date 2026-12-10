@@ -45,7 +45,7 @@ onMounted(() => {
 
 <template>
   <router-view v-if="isHosted && route.path === '/login'" />
-  <div v-else-if="isPortalLayout" class="min-h-screen flex flex-col bg-[#fafafa] dark:bg-[#09090b] text-[#18181b] dark:text-[#fafafa]">
+  <div v-else-if="isPortalLayout" class="mcp-portal-shell">
     <McpPortalHeader />
     <main class="flex-1 min-w-0">
       <router-view />
