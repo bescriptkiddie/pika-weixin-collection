@@ -60,14 +60,14 @@ const router = createRouter({
 
     // ── 旧路径重定向 ──────────────────────────────────────────────────────
     // 重定向在守卫之前解析，守卫里看到的 to.path 已经是新路径。
-    { path: '/', redirect: '/pool' },
+    { path: '/', redirect: () => (isHosted ? '/mcp' : '/pool') },
     { path: '/config', redirect: '/settings' },
     { path: '/profile', redirect: '/account' },
     { path: '/monitor', redirect: '/runs/monitor' },
     { path: '/logs', redirect: '/runs/logs' },
     { path: '/channels', redirect: '/collect/channels' },
     { path: '/public-collection', redirect: '/collect/link' },
-    { path: '/:pathMatch(.*)*', redirect: '/pool' },
+    { path: '/:pathMatch(.*)*', redirect: () => (isHosted ? '/mcp' : '/pool') },
   ],
 })
 
@@ -76,7 +76,7 @@ router.beforeEach(async to => {
   if (!viewer.value) await checkSession()
   if (!viewer.value && to.path !== '/login') return { path: '/login', query: { next: to.fullPath } }
   if (viewer.value && to.path === '/login') return safeReturnPath(to.query.next)
-  if (isMember.value && !memberPage(to.path)) return '/settings'
+  if (isMember.value && !memberPage(to.path)) return '/mcp'
   return true
 })
 

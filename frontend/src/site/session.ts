@@ -5,14 +5,14 @@ export interface SiteUser { username: string; role: 'member' | 'admin'; enabled:
 export const viewer = shallowRef<SiteUser | null>(null)
 export const isMember = computed(() => isHosted && viewer.value?.role === 'member')
 export function memberPage(path: string) {
-  return ['/collect/link', '/collect/channels', '/mcp', '/feed', '/settings', '/runs/monitor', '/account', '/stats', '/runs/logs'].includes(path)
+  return ['/mcp', '/account', '/settings'].includes(path)
 }
 export const sessionProblem = shallowRef('')
 const nativeFetch = window.fetch.bind(window)
 const sessionSignal = 'wxcollect-session-change'
 
 export function safeReturnPath(value: unknown) {
-  return typeof value === 'string' && /^\/(?!\/)/.test(value) && !value.startsWith('/login') ? value : '/settings'
+  return typeof value === 'string' && /^\/(?!\/)/.test(value) && !value.startsWith('/login') ? value : (isHosted ? '/mcp' : '/pool')
 }
 
 export async function checkSession() {

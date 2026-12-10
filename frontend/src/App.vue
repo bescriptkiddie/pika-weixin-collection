@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { isHosted, isMember, viewer } from '@/site/session'
 import { Menu } from 'lucide-vue-next'
 import AppSidebar from '@/components/layout/AppSidebar.vue'
+import McpPortalHeader from '@/components/layout/McpPortalHeader.vue'
 import { useArticlesStore } from '@/stores/articles'
 import { useConfigStore } from '@/stores/config'
 import { useContentItemsStore } from '@/stores/contentItems'
@@ -16,22 +17,40 @@ const sidebarCollapsed = ref(false)
 const mobileSidebarOpen = ref(false)
 const selectedAccount = ref('')
 const selectedSourceType = ref('')
+const workspaceDataLoaded = ref(false)
 
 const route = useRoute()
-watch(() => route.fullPath, () => { mobileSidebarOpen.value = false })
+const isPortalLayout = computed(() => isHosted && (route.path === '/mcp' || route.path === '/account'))
 
-onMounted(async () => {
-  if (isHosted && !viewer.value) return
-  configStore.initTheme()
+async function ensureWorkspaceData() {
+  if (workspaceDataLoaded.value) return
+  if (isHosted && (!viewer.value || route.path === '/login' || isPortalLayout.value)) return
+  workspaceDataLoaded.value = true
   await Promise.all([
     articlesStore.loadData(),
     isMember.value ? Promise.resolve() : contentItemsStore.loadAll(),
   ])
+}
+
+watch(() => route.fullPath, () => {
+  mobileSidebarOpen.value = false
+  void ensureWorkspaceData()
+})
+
+onMounted(() => {
+  configStore.initTheme()
+  void ensureWorkspaceData()
 })
 </script>
 
 <template>
   <router-view v-if="isHosted && route.path === '/login'" />
+  <div v-else-if="isPortalLayout" class="min-h-screen flex flex-col bg-[#fafafa] dark:bg-[#09090b] text-[#18181b] dark:text-[#fafafa]">
+    <McpPortalHeader />
+    <main class="flex-1 min-w-0">
+      <router-view />
+    </main>
+  </div>
   <div v-else class="flex h-screen overflow-hidden bg-[var(--color-background)] text-[var(--color-foreground)]">
     <div
       v-if="mobileSidebarOpen"

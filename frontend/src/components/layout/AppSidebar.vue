@@ -125,6 +125,18 @@ function selectSourceType(type: string) {
         <span v-if="!collapsed" class="app-sidebar-title">内容中枢</span>
       </div>
 
+      <div v-if="isHosted" class="px-2 pt-2">
+        <router-link
+          to="/mcp"
+          class="app-sidebar-link"
+          :class="collapsed ? 'app-sidebar-link--collapsed' : ''"
+          :title="collapsed ? '返回 MCP 接入中心' : ''"
+        >
+          <Plug class="h-4 w-4 shrink-0" />
+          <span v-if="!collapsed">← MCP 接入中心</span>
+        </router-link>
+      </div>
+
       <nav class="app-sidebar-nav">
         <div v-for="group in visibleGroups" :key="group.name" class="app-sidebar-group">
           <div v-if="!collapsed" class="app-sidebar-section-hd">
