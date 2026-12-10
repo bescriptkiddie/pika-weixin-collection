@@ -1690,7 +1690,20 @@ def search_xhs_by_keyword(
         source_mode = "pgy_hot_search_fallback"
         cost_cents += float(res.get("cost_cents") or 0)
 
-    # Fallback 2: TikHub app_v2 search_notes
+    # Fallback 2: EveryInfra Pugongying Content Square (stable ~14s, 20 notes/call, handles narrow long-tail phrases)
+    if not res.get("ok") and not res.get("missing_key") and not res.get("budget_exhausted"):
+        res = run_monid_xhs(
+            service,
+            "xhs_search_notes",
+            PROVIDER_EVERYINFRA,
+            EP_EI_PGY_SQUARE,
+            {"keyword": kw.split(",")[0].strip()},
+        )
+        used_provider = PROVIDER_EVERYINFRA
+        source_mode = "ei_pgy_search_fallback"
+        cost_cents += float(res.get("cost_cents") or 0)
+
+    # Fallback 3: TikHub app_v2 search_notes
     if not res.get("ok") and not res.get("missing_key") and not res.get("budget_exhausted"):
         th_params = {
             "keyword": kw,
@@ -1702,19 +1715,6 @@ def search_xhs_by_keyword(
         res = run_monid_xhs(service, "xhs_search_notes", PROVIDER_TIKHUB, EP_TH_SEARCH_NOTES, th_params)
         used_provider = PROVIDER_TIKHUB
         source_mode = "app_v2_search_fallback"
-        cost_cents += float(res.get("cost_cents") or 0)
-
-    # Fallback 3: EveryInfra Pugongying Content Square
-    if not res.get("ok") and not res.get("missing_key") and not res.get("budget_exhausted"):
-        res = run_monid_xhs(
-            service,
-            "xhs_search_notes",
-            PROVIDER_EVERYINFRA,
-            EP_EI_PGY_SQUARE,
-            {"keyword": kw.split(",")[0].strip()},
-        )
-        used_provider = PROVIDER_EVERYINFRA
-        source_mode = "ei_pgy_search_fallback"
         cost_cents += float(res.get("cost_cents") or 0)
 
     if not res.get("ok"):
