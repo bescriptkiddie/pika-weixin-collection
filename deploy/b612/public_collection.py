@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from difflib import SequenceMatcher
 from hashlib import sha256
 import fcntl
@@ -25,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from public_discovery import article_identity, canonical_article, discover_articles, publisher_page
 from public_reader import read_wechat_article
-from monid_reader import monid_configured, read_monid_article
+from monid_reader import PROCESSING as MONID_PROCESSING, _key as monid_api_key, _poll_status as monid_poll_status, monid_configured, read_monid_article
 
 LIMIT = 8
 MAX_MONID_CENTS = 5
@@ -597,6 +598,62 @@ class Collection:
             fetched_at=?,body_source=? WHERE run_id=? AND id=?""", (result["title"],result["author"],result["word_count"],
             result["publisher"],result["reason"],stamp(),source,run,aid))
 
+    def reconcile_unknown_api_calls(self, limit: int = 12) -> int:
+        """Settle timed-out api_calls rows with a remote_run_id via $0 GET /v1/runs/{id} so $0 upstream errors free phantom reservations."""
+        self.setup()
+        with self.db() as db:
+            pending = db.execute(
+                """SELECT id, remote_run_id FROM api_calls
+                   WHERE cost_micro_usd IS NULL
+                     AND status IN ('unknown', 'submitted')
+                     AND remote_run_id IS NOT NULL
+                     AND remote_run_id != ''
+                   ORDER BY created_at DESC LIMIT ?""",
+                (max(1, min(30, int(limit))),),
+            ).fetchall()
+        if not pending:
+            return 0
+        key = monid_api_key()
+        if not key:
+            return 0
+        settled = 0
+        deadline = time.monotonic() + 15.0
+        for row in pending:
+            if time.monotonic() >= deadline:
+                break
+            rid = str(row["remote_run_id"] or "").strip()
+            try:
+                code, data = monid_poll_status(key, rid, deadline)
+            except Exception:
+                continue
+            if code != 200 or not isinstance(data, dict):
+                continue
+            state = str(data.get("status") or "")
+            if state in MONID_PROCESSING or not state:
+                continue
+            cost_obj = data.get("cost")
+            settled_micro: int | None = None
+            if isinstance(cost_obj, dict) and cost_obj.get("currency") == "USD" and cost_obj.get("value") is not None:
+                try:
+                    dec = Decimal(str(cost_obj["value"])) * Decimal(1_000_000)
+                    if dec.is_finite() and dec >= 0:
+                        settled_micro = int(dec.to_integral_value(rounding=ROUND_CEILING))
+                except (ValueError, InvalidOperation):
+                    settled_micro = None
+            if settled_micro is None and state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
+                settled_micro = 0
+            if settled_micro is None:
+                continue
+            p_resp = data.get("providerResponse") if isinstance(data.get("providerResponse"), dict) else {}
+            new_status = (
+                "completed"
+                if (state in {"COMPLETED", "SUCCEEDED"} and p_resp.get("httpStatus") == 200)
+                else "failed"
+            )
+            self.update_api_call(str(row["id"]), status=new_status, cost_micro_usd=settled_micro, remote_run_id=rid)
+            settled += 1
+        return settled
+
     def reserve_api_call(
         self,
         kind: str,
@@ -607,6 +664,7 @@ class Collection:
         micro_usd: int | None = None,
     ) -> str | None:
         self.setup()
+        self.reconcile_unknown_api_calls(limit=10)
         effective_micro = micro_usd if (micro_usd is not None and micro_usd > 0) else max(1, cents) * 10000
         effective_cents = max(1, (effective_micro + 9999) // 10000)
         call_id = uuid4().hex

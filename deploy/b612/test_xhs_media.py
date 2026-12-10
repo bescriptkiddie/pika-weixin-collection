@@ -556,6 +556,28 @@ class XhsMediaAndIsolationTests(unittest.TestCase):
         self.assertEqual(local_viral["total"], 1)
         self.assertEqual(local_viral["items"][0]["read_count"], 35800)
 
+        # 4) Timed-out unknown api_calls with remote_run_id auto-reconcile $0 failed upstream runs so phantom spend is released
+        with patch.object(pc, "DAILY_MONID_CENTS", 1), \
+             patch.object(pc, "monid_api_key", return_value="unit-key"), \
+             patch.object(
+                 pc,
+                 "monid_poll_status",
+                 return_value=(
+                     200,
+                     {
+                         "status": "COMPLETED",
+                         "providerResponse": {"httpStatus": 502},
+                         "cost": {"value": 0, "currency": "USD"},
+                     },
+                 ),
+             ):
+            stale_id = self.service.reserve_api_call("xhs_search_notes", "tikhub:search", micro_usd=10_000)
+            self.assertIsNotNone(stale_id)
+            self.service.update_api_call(stale_id, status="unknown", remote_run_id="01M9F8G3JGF4EJE0E618TDQ4X2")
+            # Next reservation auto-reconciles the $0 failed run and succeeds within the 1-cent cap!
+            next_id = self.service.reserve_api_call("xhs_search_notes", "everyinfra:search", micro_usd=5556)
+            self.assertIsNotNone(next_id)
+
 
 if __name__ == "__main__":
     unittest.main()
