@@ -299,6 +299,7 @@ class XhsMediaAndIsolationTests(unittest.TestCase):
                 for fn in (
                     lambda: xhs_media.collect_xhs_creator(member_service, "Alina霖子"),
                     lambda: xhs_media.search_xhs_by_keyword(member_service, "AI工作流"),
+                    lambda: xhs_media.discover_xhs_hot_notes(member_service, keywords="销售,获客"),
                     lambda: xhs_media.fetch_xhs_note_detail(member_service, note_id=SAMPLE_NOTE_ID),
                     lambda: wechat_media.collect_channels_creator(member_service, "Alina霖子"),
                     lambda: wechat_media.search_channels_by_keyword(member_service, "AI工作流"),
@@ -440,6 +441,120 @@ class XhsMediaAndIsolationTests(unittest.TestCase):
         self.assertEqual(norm["ip_location"], "")
         self.assertEqual(len(norm["images"]), 2)
         self.assertEqual(norm["has_full_text"], 1)
+
+    def test_pgy_hot_square_discovery_low_follower_filter_and_search_failover(self):
+        # Exact live response shape from tikhub:/api/v1/xiaohongshu/pgy/get_content_square
+        recent_pub = xhs_media.datetime.now(xhs_media.CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        pgy_output = {
+            "data": {
+                "pageInfoDto": {"pageNum": 1, "pageSize": 20, "total": 100, "totalPage": 0},
+                "noteList": [
+                    {
+                        "noteInfo": {
+                            "noteId": "6b0e723a000000002c018d9a",
+                            "title": "卖护肤，模仿她就够了",
+                            "noteType": 1,
+                            "noteLink": "https://www.xiaohongshu.com/explore/6b0e723a000000002c018d9a?xsec_token=QBt4ZEEbNA&xsec_source=pc_pgy",
+                            "notePublishTime": recent_pub,
+                            "likeNum": 1280,
+                            "favNum": 1640,
+                            "cmtNum": 42,
+                            "readNum": 35800,
+                            "videoDuration": 0,
+                            "noteImages": [{"imageUrl": "https://ci.xiaohongshu.com/pgy1.jpg"}],
+                        },
+                        "userInfo": {
+                            "userId": "634f6d1b000000001802f9f3",
+                            "nickName": "苏格私域变现",
+                            "avatar": "https://sns-avatar-qc.xhscdn.com/avatar/a1.jpg",
+                            "fansNum": 1112,
+                        },
+                    },
+                    {
+                        "noteInfo": {
+                            "noteId": "6b110dd5000000001203d290",
+                            "title": "头部大号常规日常帖",
+                            "noteType": 2,
+                            "noteLink": "https://www.xiaohongshu.com/explore/6b110dd5000000001203d290?xsec_token=QBcrAIeI&xsec_source=pc_pgy",
+                            "notePublishTime": "2024-05-10 10:00:00",
+                            "likeNum": 180,
+                            "favNum": 90,
+                            "cmtNum": 5,
+                            "readNum": 2500,
+                            "videoDuration": 46,
+                            "videoUrl": "http://v.xiaohongshu.com/stream/demo.mp4",
+                            "noteImages": [{"imageUrl": "https://ci.xiaohongshu.com/pgy2.jpg"}],
+                        },
+                        "userInfo": {
+                            "userId": "5d652e9a000000000100590c",
+                            "nickName": "大号博主",
+                            "fansNum": 500000,
+                        },
+                    },
+                ],
+            }
+        }
+
+        calls: list[tuple[str, str, dict]] = []
+
+        def fake_run(service, kind, provider, endpoint, params, *, run_id=None, deadline=None):
+            calls.append((provider, endpoint, dict(params)))
+            if (provider, endpoint) == ("everyinfra", xhs_media.EP_EI_SEARCH):
+                return {"ok": False, "reason": "provider outage 503"}
+            if (provider, endpoint) == ("tikhub", xhs_media.EP_TH_PGY_SQUARE):
+                return {"ok": True, "cost_cents": 2.0, "output": pgy_output}
+            raise AssertionError(f"unexpected call: {provider} {endpoint}")
+
+        with patch.object(xhs_media, "monid_configured", return_value=True), \
+             patch.object(xhs_media, "run_monid_xhs", side_effect=fake_run):
+            # 1) discover_xhs_hot_notes batch-normalizes comma keywords, filters low-follower + <=7d + >=1000 likes
+            hot_res = xhs_media.discover_xhs_hot_notes(
+                self.service,
+                keywords="销售， 销冠、获客",
+                board="lead_generation",
+                window_days=7,
+                sort="likes",
+                note_type="normal",
+                max_publish_days=7,
+                min_likes=1000,
+                low_follower_viral_only=True,
+            )
+            self.assertTrue(hot_res["ok"])
+            self.assertEqual(hot_res["keywords"], "销售,销冠,获客")
+            self.assertEqual(calls[-1][2]["biz_type"], 5)
+            self.assertEqual(calls[-1][2]["note_type"], 1)
+            self.assertEqual(hot_res["stats"]["raw_fetched_count"], 2)
+            self.assertEqual(hot_res["fetched_count"], 1)
+            top = hot_res["items"][0]
+            self.assertEqual(top["note_id"], "6b0e723a000000002c018d9a")
+            self.assertEqual(top["read_count"], 35800)
+            self.assertEqual(top["author_followers"], 1112)
+            self.assertGreater(top["like_to_follower_ratio"], 1.0)
+            self.assertIn("xsec_token=QBt4ZEEbNA", top["url"])
+
+            # 2) search_xhs_by_keyword sends fixed "most_liked" enum to EveryInfra, and on 503 automatically fails over to PGY!
+            s_res = xhs_media.search_xhs_by_keyword(
+                self.service,
+                "销售话术",
+                sort="hot",
+                publish_time="week",
+                max_publish_days=7,
+                min_likes=1000,
+            )
+            self.assertEqual(calls[-2], ("everyinfra", xhs_media.EP_EI_SEARCH, {"keyword": "销售话术", "date_range": "last_7_days", "sort": "most_liked"}))
+            self.assertEqual(s_res["source_mode"], "pgy_hot_search_fallback")
+            self.assertEqual(s_res["fetched_count"], 1)
+            self.assertEqual(s_res["items"][0]["like_count"], 1280)
+
+        # 3) Local $0 list_archived_xhs_notes supports sort="most_read", min_likes, and max_publish_days
+        local_viral = xhs_media.list_archived_xhs_notes(
+            self.service,
+            sort="most_read",
+            min_likes=1000,
+            max_publish_days=7,
+        )
+        self.assertEqual(local_viral["total"], 1)
+        self.assertEqual(local_viral["items"][0]["read_count"], 35800)
 
 
 if __name__ == "__main__":

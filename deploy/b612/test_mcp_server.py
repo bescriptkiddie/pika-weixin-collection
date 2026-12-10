@@ -158,6 +158,7 @@ class McpServerTest(unittest.TestCase):
                 "collect_external_source",
                 "sync_external_sources",
                 "list_xhs_notes",
+                "discover_xhs_hot_notes",
                 "collect_xhs_creator",
                 "search_xhs_notes",
                 "get_xhs_note_detail",
@@ -481,6 +482,35 @@ class McpServerTest(unittest.TestCase):
             self.assertFalse(c_out["isError"])
             self.assertEqual(c_out["structuredContent"]["fetched_count"], 1)
 
+        with patch("xhs_media.discover_xhs_hot_notes", return_value={
+            "ok": True,
+            "board": "hot",
+            "board_label": "小红书热门",
+            "keywords": "销售,销冠",
+            "window_days": 7,
+            "provider": "tikhub",
+            "source_mode": "pgy_hot_7d",
+            "fetched_count": 1,
+            "cost_cents": 2.0,
+            "stats": {
+                "raw_fetched_count": 20,
+                "matched_count": 1,
+                "published_within_7d_count": 5,
+                "published_within_30d_count": 15,
+                "over_1000_likes_count": 1,
+                "max_likes_in_batch": 1560,
+                "max_saves_in_batch": 1820,
+                "max_reads_in_batch": 42000,
+            },
+            "items": fake_creator_res["items"],
+        }):
+            dh_out = self.rpc(
+                "tools/call",
+                {"name": "discover_xhs_hot_notes", "arguments": {"keywords": "销售,销冠", "window_days": 7, "min_likes": 1000}},
+            ).json()["result"]
+            self.assertFalse(dh_out["isError"])
+            self.assertEqual(dh_out["structuredContent"]["fetched_count"], 1)
+
         with patch("xhs_media.search_xhs_by_keyword", return_value={"ok": True, "keyword": "AI", "provider": "everyinfra", "fetched_count": 1, "cost_cents": 0.5556, "items": fake_creator_res["items"]}):
             s_out = self.rpc("tools/call", {"name": "search_xhs_notes", "arguments": {"keyword": "AI", "sort": "hot"}}).json()["result"]
             self.assertFalse(s_out["isError"])
@@ -533,6 +563,9 @@ class McpServerTest(unittest.TestCase):
                 denied = self.rpc("tools/call", {"name": "search_xhs_notes", "arguments": {"keyword": "一人公司"}}).json()["result"]
                 self.assertTrue(denied["isError"])
                 self.assertIn("不会消耗站点公共额度", denied["content"][0]["text"])
+                denied_hot = self.rpc("tools/call", {"name": "discover_xhs_hot_notes", "arguments": {"keywords": "一人公司"}}).json()["result"]
+                self.assertTrue(denied_hot["isError"])
+                self.assertIn("不会消耗站点公共额度", denied_hot["content"][0]["text"])
                 net_spy.assert_not_called()
 
 

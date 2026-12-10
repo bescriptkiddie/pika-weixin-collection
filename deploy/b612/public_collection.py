@@ -235,6 +235,8 @@ class Collection:
                         collect_count INTEGER NOT NULL DEFAULT 0,
                         comment_count INTEGER NOT NULL DEFAULT 0,
                         share_count INTEGER NOT NULL DEFAULT 0,
+                        read_count INTEGER NOT NULL DEFAULT 0,
+                        author_followers INTEGER NOT NULL DEFAULT 0,
                         source_provider TEXT NOT NULL DEFAULT '',
                         source_mode TEXT NOT NULL DEFAULT '',
                         fetched_at TEXT NOT NULL
@@ -267,6 +269,10 @@ class Collection:
                                 "monid_status":"TEXT NOT NULL DEFAULT 'not_used'", "monid_reason":"TEXT NOT NULL DEFAULT ''",
                                 "monid_cost_micro_usd":"INTEGER DEFAULT 0", "monid_run_id":"TEXT"},
                     "articles": {"publisher":"TEXT", "original_body_source":"TEXT"},
+                    "xhs_notes": {
+                        "read_count": "INTEGER NOT NULL DEFAULT 0",
+                        "author_followers": "INTEGER NOT NULL DEFAULT 0",
+                    },
                 }
                 for table, columns in additions.items():
                     existing_columns = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}

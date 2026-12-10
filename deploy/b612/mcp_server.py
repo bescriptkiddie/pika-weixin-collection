@@ -51,8 +51,9 @@ SERVER_INSTRUCTIONS = (
     "若本地没有目标公众号文章，调用 collect_account_articles 按公众号名称直接抓取最新文章与正文，或传入 mp.weixin.qq.com 链接调用 fetch_article_by_url；"
     "2) 视频号数据：先用 list_channels_videos 查本地已存视频号记录；需要拉取某位视频号博主主页作品时调用 collect_channels_account；"
     "需要按主题关键词搜视频号时调用 search_channels_videos；给定视频号分享短链（weixin.qq.com/sph/...）或 video_id 时调用 get_channels_video_detail；"
-    "3) 小红书数据：先用 list_xhs_notes 查本地已存小红书笔记（0 费用）；需要抓取某位小红书博主主页最新笔记时调用 collect_xhs_creator；"
-    "需要按主题关键词搜小红书笔记时调用 search_xhs_notes；给定小红书手机分享口令（xhslink.com/...）、网页链接或 note_id 读取全文/原图/热门评论时调用 get_xhs_note_detail；"
+    "3) 小红书数据：找最新热点或近期爆文首选 discover_xhs_hot_notes（直连小红书蒲公英内容广场近 3/7/14/30 日起量热门榜，支持英文逗号分隔多关键词一次批量扫描最多 34 篇，带真实阅读量 read_count、博主粉丝数 author_followers、低粉爆款筛选与精确发布天数过滤）；"
+    "先用 list_xhs_notes 查本地已存小红书笔记（0 费用，支持按点赞/收藏/阅读排序及时间与赞藏门槛过滤）；需要抓取某位小红书博主主页最新笔记时调用 collect_xhs_creator；"
+    "需要按普通关键词搜小红书笔记时调用 search_xhs_notes（上游波动时自动切换蒲公英热门通道兜底）；给定小红书手机分享口令（xhslink.com/...）、网页链接或 note_id 读取全文/原图/热门评论时调用 get_xhs_note_detail；"
     "查看当前小红书热搜趋势词（0 费用公开快照）时调用 get_xhs_hot_trends；"
     "4) 外部信源（B站空间 / B站视频 / GitHub 仓库 / 播客 RSS / 通用 RSS）：先用 list_external_sources 查已配置信源，用 list_external_items 免费检索已入库的 B站视频口播稿、播客、GitHub 文档与 RSS 全文；"
     "拿到新链接时直接调用 collect_external_source，它会自动识别类型、登记配置并同步到统一内容池；"
@@ -445,7 +446,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "list_xhs_notes",
-        "description": "在当前工作区已保存的小红书笔记库中按博主名称、关键词、笔记类型（图文/视频）本地秒查，0 费用即时返回。",
+        "description": "在当前工作区已保存的小红书笔记库中按博主名称、关键词、笔记类型、排序方式（最新/最热/最多收藏/最多阅读）、赞藏门槛及近 N 天发布范围本地秒查，0 费用即时返回。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -463,6 +464,30 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "笔记类型筛选：all=全部，normal=图文笔记，video=视频笔记（默认 all）。",
                     "default": "all",
                 },
+                "sort": {
+                    "type": "string",
+                    "enum": ["latest", "hot", "most_saved", "most_read"],
+                    "description": "本地排序方式：latest=最新发布，hot=最多点赞，most_saved=最多收藏，most_read=最多阅读（默认 latest）。",
+                    "default": "latest",
+                },
+                "min_likes": {
+                    "type": "integer",
+                    "description": "最低点赞数过滤（默认 0，例如传 1000 仅看千赞笔记）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "min_saves": {
+                    "type": "integer",
+                    "description": "最低收藏数过滤（默认 0，干货赛道推荐按收藏筛选）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "max_publish_days": {
+                    "type": "integer",
+                    "description": "仅看最近 N 天内发布的笔记（默认 0 不限，例如传 7 严格只看近 7 天新发）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
                 "has_full_text_only": {
                     "type": "boolean",
                     "description": "是否只返回已拉取完整详情正文的笔记（默认 false）。",
@@ -479,6 +504,78 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": 20,
                     "minimum": 1,
                     "maximum": 100,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "discover_xhs_hot_notes",
+        "description": "【找小红书最新热点/爆文首选】直连小红书蒲公英内容广场近期起量热门爆文榜（近 3/7/14/30 天），单次返回最多 34 篇，支持留空看整榜全站爆款，或用英文逗号分隔多个核心词（如「销售,销冠,谈单,获客」）一次批量扫描。额外返回普通搜索没有的真实阅读量（read_count）、博主粉丝数（author_followers）、赞粉比与精确发布天数（age_days），支持一键筛选低粉爆款或严格限定近 N 天新发。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keywords": {
+                    "type": "string",
+                    "description": "搜索词（可选；留空直接看整榜全站/类目爆款；支持英文逗号分隔多词一次批量搜，如「销售,销冠,谈单,获客,私域」）。",
+                },
+                "board": {
+                    "type": "string",
+                    "enum": ["hot", "lead_generation", "product_seeding", "ecommerce", "sponsored", "ecommerce_hot"],
+                    "description": "榜单类型：hot=小红书全站热门（默认），lead_generation=客资收集（咨询/销售/获客类推荐），product_seeding=产品种草，ecommerce=电商推广，sponsored=蒲公英商单，ecommerce_hot=电商热门。",
+                    "default": "hot",
+                },
+                "window_days": {
+                    "type": "integer",
+                    "enum": [3, 7, 14, 30],
+                    "description": "近期起量热点统计窗口（天数）：3、7（默认近 7 日起量热点）、14 或 30。",
+                    "default": 7,
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["likes", "saves", "reads", "impressions", "comments", "engage_rate"],
+                    "description": "排序指标：likes=点赞数（默认），saves=收藏数（干货类推荐），reads=真实阅读量，impressions=曝光量，comments=评论数，engage_rate=互动率。",
+                    "default": "likes",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "按内容类目或行业过滤（可选，如「职场」「科技数码」「教育」「美妆」）。",
+                },
+                "note_type": {
+                    "type": "string",
+                    "enum": ["all", "normal", "video"],
+                    "description": "笔记类型筛选：all=不限，normal=图文，video=视频（默认 all）。",
+                    "default": "all",
+                },
+                "max_publish_days": {
+                    "type": "integer",
+                    "description": "按真实发布时间严格过滤 <= N 天内新发（默认 0 保留该热点窗口内全部近期起量笔记并标注 age_days；若严格只要 7 天内新发可传 7）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "min_likes": {
+                    "type": "integer",
+                    "description": "最低点赞数过滤（默认 0；垂直干货赛道建议先设 0 或 100 查看真实分布，大众赛道可设 1000）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "min_saves": {
+                    "type": "integer",
+                    "description": "最低收藏数过滤（默认 0）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "low_follower_viral_only": {
+                    "type": "boolean",
+                    "description": "是否仅保留「低粉爆款」（点赞或收藏 >= 粉丝数 30%，或万粉以内赞/藏破百、阅读破 3000，默认 false）。",
+                    "default": False,
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "页码（1-3，每页最多 34 篇，每个热门榜共 Top 100，默认 1）。",
+                    "default": 1,
+                    "minimum": 1,
+                    "maximum": 3,
                 },
             },
             "additionalProperties": False,
@@ -526,6 +623,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["all", "day", "week", "month", "half_year"],
                     "description": "发布时间范围：all=不限，day=24小时内，week=最近一周，month=最近30天，half_year=最近半年（默认 all）。",
                     "default": "all",
+                },
+                "min_likes": {
+                    "type": "integer",
+                    "description": "最低点赞数过滤（默认 0，可选）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "min_saves": {
+                    "type": "integer",
+                    "description": "最低收藏数过滤（默认 0，可选）。",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "max_publish_days": {
+                    "type": "integer",
+                    "description": "按真实发布时间严格过滤 <= N 天内新发（默认 0，可选）。",
+                    "default": 0,
+                    "minimum": 0,
                 },
             },
             "required": ["keyword"],
@@ -1938,7 +2053,10 @@ def _run_list_external_items(args: dict[str, Any]) -> dict[str, Any]:
 # ── Xiaohongshu (小红书) MCP Tools ────────────────────────────────────────────
 
 def _run_list_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"creator", "query", "note_type", "has_full_text_only", "include_content", "limit"}
+    allowed = {
+        "creator", "query", "note_type", "sort", "min_likes", "min_saves",
+        "max_publish_days", "has_full_text_only", "include_content", "limit",
+    }
     if set(args.keys()) - allowed:
         raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
     creator = _expect_optional_str(args, "creator", 160)
@@ -1946,6 +2064,12 @@ def _run_list_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
     note_type = _expect_optional_str(args, "note_type", 20) or "all"
     if note_type not in {"all", "normal", "video"}:
         raise _ToolInputError(f"参数 note_type 无效：{note_type}")
+    sort = _expect_optional_str(args, "sort", 20) or "latest"
+    if sort not in {"latest", "hot", "most_saved", "most_read"}:
+        raise _ToolInputError(f"参数 sort 无效：{sort}")
+    min_likes = _expect_int(args, "min_likes", 0, 0, 10_000_000) or 0
+    min_saves = _expect_int(args, "min_saves", 0, 0, 10_000_000) or 0
+    max_publish_days = _expect_int(args, "max_publish_days", 0, 0, 3650) or 0
     has_full_text_only = _expect_bool(args, "has_full_text_only", False)
     include_content = _expect_bool(args, "include_content", False)
     limit = _expect_int(args, "limit", 20, 1, 100) or 20
@@ -1955,6 +2079,10 @@ def _run_list_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
         creator=creator,
         query=query,
         note_type="" if note_type == "all" else note_type,
+        sort=sort,
+        min_likes=min_likes,
+        min_saves=min_saves,
+        max_publish_days=max_publish_days,
         has_full_text_only=has_full_text_only,
         include_content=include_content,
         limit=limit,
@@ -1962,7 +2090,57 @@ def _run_list_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
     summary = (
         f"小红书本地库共匹配 {res['total']} 篇笔记，本次返回 {len(res['items'])} 篇。"
         if res["total"]
-        else "当前工作区未找到匹配的小红书笔记。可调用 collect_xhs_creator 按博主采集，或调用 search_xhs_notes 按关键词搜索。"
+        else "当前工作区未找到匹配的小红书笔记。找最新热点推荐调用 discover_xhs_hot_notes，按博主采集可调用 collect_xhs_creator。"
+    )
+    return _tool_result(res, summary)
+
+
+def _run_discover_xhs_hot_notes(args: dict[str, Any]) -> dict[str, Any]:
+    allowed = {
+        "keywords", "board", "window_days", "sort", "category", "note_type",
+        "max_publish_days", "min_likes", "min_saves", "low_follower_viral_only", "page",
+    }
+    if set(args.keys()) - allowed:
+        raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
+    keywords = _expect_optional_str(args, "keywords", 100)
+    board = _expect_optional_str(args, "board", 30) or "hot"
+    window_days = _expect_int(args, "window_days", 7, 3, 30) or 7
+    if window_days not in {3, 7, 14, 30}:
+        raise _ToolInputError("参数 window_days 仅支持 3、7、14 或 30")
+    sort = _expect_optional_str(args, "sort", 20) or "likes"
+    category = _expect_optional_str(args, "category", 60)
+    note_type = _expect_optional_str(args, "note_type", 20) or "all"
+    max_publish_days = _expect_int(args, "max_publish_days", 0, 0, 3650) or 0
+    min_likes = _expect_int(args, "min_likes", 0, 0, 10_000_000) or 0
+    min_saves = _expect_int(args, "min_saves", 0, 0, 10_000_000) or 0
+    low_follower_viral_only = _expect_bool(args, "low_follower_viral_only", False)
+    page = _expect_int(args, "page", 1, 1, 3) or 1
+
+    try:
+        res = xhs_media.discover_xhs_hot_notes(
+            public_collection.store(),
+            keywords=keywords,
+            board=board,
+            window_days=window_days,
+            sort=sort,
+            category=category,
+            note_type=note_type,
+            max_publish_days=max_publish_days,
+            min_likes=min_likes,
+            min_saves=min_saves,
+            low_follower_viral_only=low_follower_viral_only,
+            page=page,
+        )
+    except HTTPException as exc:
+        return _tool_result({"ok": False, "keywords": keywords, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
+
+    st = res["stats"]
+    kw_label = f"关键词「{res['keywords']}」" if res["keywords"] else "整榜"
+    summary = (
+        f"小红书蒲公英「{res['board_label']}」近 {res['window_days']} 日热门（{kw_label}）："
+        f"原始起量池 {st['raw_fetched_count']} 篇（最高 {st['max_likes_in_batch']} 赞 / {st['max_saves_in_batch']} 藏 / {st['max_reads_in_batch']} 阅读，"
+        f"严格 7 天内新发 {st['published_within_7d_count']} 篇，千赞以上 {st['over_1000_likes_count']} 篇），"
+        f"筛选后返回 {res['fetched_count']} 篇。"
     )
     return _tool_result(res, summary)
 
@@ -1984,7 +2162,7 @@ def _run_collect_xhs_creator(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_search_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"keyword", "sort", "note_type", "publish_time"}
+    allowed = {"keyword", "sort", "note_type", "publish_time", "min_likes", "min_saves", "max_publish_days"}
     if set(args.keys()) - allowed:
         raise _ToolInputError(f"未知参数：{', '.join(sorted(set(args.keys()) - allowed))}")
     keyword = _expect_optional_str(args, "keyword", 100)
@@ -1993,6 +2171,9 @@ def _run_search_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
     sort = _expect_optional_str(args, "sort", 30) or "general"
     note_type = _expect_optional_str(args, "note_type", 20) or "all"
     publish_time = _expect_optional_str(args, "publish_time", 20) or "all"
+    min_likes = _expect_int(args, "min_likes", 0, 0, 10_000_000) or 0
+    min_saves = _expect_int(args, "min_saves", 0, 0, 10_000_000) or 0
+    max_publish_days = _expect_int(args, "max_publish_days", 0, 0, 3650) or 0
     try:
         res = xhs_media.search_xhs_by_keyword(
             public_collection.store(),
@@ -2000,10 +2181,13 @@ def _run_search_xhs_notes(args: dict[str, Any]) -> dict[str, Any]:
             sort=sort,
             note_type=note_type,
             publish_time=publish_time,
+            min_likes=min_likes,
+            min_saves=min_saves,
+            max_publish_days=max_publish_days,
         )
     except HTTPException as exc:
         return _tool_result({"ok": False, "keyword": keyword, "reason": str(exc.detail)}, str(exc.detail), is_error=True)
-    summary = f"小红书关键词「{keyword}」搜索完成：共入库并返回 {res['fetched_count']} 篇笔记。"
+    summary = f"小红书关键词「{keyword}」搜索完成：共入库并返回 {res['fetched_count']} 篇笔记（通道：{res.get('source_mode') or 'keyword_search'}）。"
     return _tool_result(res, summary)
 
 
@@ -2078,6 +2262,7 @@ TOOL_HANDLERS = {
     "collect_external_source": _run_collect_external_source,
     "sync_external_sources": _run_sync_external_sources,
     "list_xhs_notes": _run_list_xhs_notes,
+    "discover_xhs_hot_notes": _run_discover_xhs_hot_notes,
     "collect_xhs_creator": _run_collect_xhs_creator,
     "search_xhs_notes": _run_search_xhs_notes,
     "get_xhs_note_detail": _run_get_xhs_note_detail,

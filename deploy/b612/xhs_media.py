@@ -52,7 +52,8 @@ from src.content_loop.url_safety import UnsafeURLError, safe_http_get_bytes
 PROVIDER_EVERYINFRA = "everyinfra"
 PROVIDER_TIKHUB = "tikhub"
 
-MAX_CALL_MICRO_USD = 10_000  # Hard ceiling: $0.01 per call
+MAX_CALL_MICRO_USD = 10_000  # Default hard ceiling: $0.01 per call
+MAX_PGY_SQUARE_MICRO_USD = 20_000  # PGY Content Square leaderboard (up to 34 hot notes/call): $0.02 per call
 
 EP_EI_SEARCH = "/xiaohongshu/search"
 EP_EI_SEARCH_USERS = "/xiaohongshu/search_users"
@@ -60,6 +61,7 @@ EP_EI_PROFILE = "/xiaohongshu/profile"
 EP_EI_USER_POSTS = "/xiaohongshu/user_posts"
 EP_EI_NOTE = "/xiaohongshu/note"
 EP_EI_COMMENTS = "/xiaohongshu/comments"
+EP_EI_PGY_SQUARE = "/xiaohongshu/pgy_content_square"
 
 EP_TH_SEARCH_NOTES = "/api/v1/xiaohongshu/app_v2/search_notes"
 EP_TH_SEARCH_USERS = "/api/v1/xiaohongshu/app_v2/search_users"
@@ -68,6 +70,7 @@ EP_TH_IMAGE_NOTE = "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
 EP_TH_VIDEO_NOTE = "/api/v1/xiaohongshu/app_v2/get_video_note_detail"
 EP_TH_NOTE_COMMENTS = "/api/v1/xiaohongshu/app_v2/get_note_comments"
 EP_TH_WEB_NOTE = "/api/v1/xiaohongshu/web_v3/fetch_note_detail"
+EP_TH_PGY_SQUARE = "/api/v1/xiaohongshu/pgy/get_content_square"
 
 # Explicitly forbidden PER_RESULT endpoints on everyinfra
 BLOCKED_PER_RESULT_ENDPOINTS = frozenset({
@@ -75,7 +78,7 @@ BLOCKED_PER_RESULT_ENDPOINTS = frozenset({
     (PROVIDER_EVERYINFRA, "/xiaohongshu/comments_batch"),
 })
 
-# Only fixed PER_CALL endpoints <= $0.01 are eligible, mapped to default input section.
+# Only fixed PER_CALL endpoints are eligible, mapped to default input section.
 ALLOWED_XHS_ENDPOINTS: dict[tuple[str, str], str] = {
     (PROVIDER_EVERYINFRA, EP_EI_SEARCH): "body",
     (PROVIDER_EVERYINFRA, EP_EI_SEARCH_USERS): "body",
@@ -83,6 +86,7 @@ ALLOWED_XHS_ENDPOINTS: dict[tuple[str, str], str] = {
     (PROVIDER_EVERYINFRA, EP_EI_USER_POSTS): "body",
     (PROVIDER_EVERYINFRA, EP_EI_NOTE): "body",
     (PROVIDER_EVERYINFRA, EP_EI_COMMENTS): "body",
+    (PROVIDER_EVERYINFRA, EP_EI_PGY_SQUARE): "body",
     (PROVIDER_TIKHUB, EP_TH_SEARCH_NOTES): "queryParams",
     (PROVIDER_TIKHUB, EP_TH_SEARCH_USERS): "queryParams",
     (PROVIDER_TIKHUB, EP_TH_USER_NOTES): "queryParams",
@@ -90,7 +94,17 @@ ALLOWED_XHS_ENDPOINTS: dict[tuple[str, str], str] = {
     (PROVIDER_TIKHUB, EP_TH_VIDEO_NOTE): "queryParams",
     (PROVIDER_TIKHUB, EP_TH_NOTE_COMMENTS): "queryParams",
     (PROVIDER_TIKHUB, EP_TH_WEB_NOTE): "queryParams",
+    (PROVIDER_TIKHUB, EP_TH_PGY_SQUARE): "body",
 }
+
+ENDPOINT_MAX_MICRO_USD: dict[tuple[str, str], int] = {
+    (PROVIDER_EVERYINFRA, EP_EI_PGY_SQUARE): 16_000,
+    (PROVIDER_TIKHUB, EP_TH_PGY_SQUARE): MAX_PGY_SQUARE_MICRO_USD,
+}
+
+
+def _endpoint_max_micro_usd(provider: str, endpoint: str) -> int:
+    return ENDPOINT_MAX_MICRO_USD.get((provider, endpoint), MAX_CALL_MICRO_USD)
 
 XHS_HEX_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
 XHSLINK_EXTRACT_RE = re.compile(r"https?://(?:www\.)?xhslink\.(?:com|cn)/[A-Za-z0-9/_-]+")
@@ -218,7 +232,8 @@ def _inspect_xhs_offer(
     if not isinstance(price, dict) or price.get("type") != "PER_CALL":
         return None
     unit_micro = _ceil_micro_usd(price.get("amount"))
-    if unit_micro is None or not (0 < unit_micro <= MAX_CALL_MICRO_USD):
+    max_micro = _endpoint_max_micro_usd(provider, endpoint)
+    if unit_micro is None or not (0 < unit_micro <= max_micro):
         return None
 
     default_mode = ALLOWED_XHS_ENDPOINTS[pair]
@@ -262,7 +277,7 @@ def _adapt_params_to_schema(params: dict[str, Any], properties: dict[str, Any]) 
         present = next((k for k in group if k in params and params[k] not in (None, "")), None)
         if not present:
             continue
-        target = next((k for k in group if k in properties), present)
+        target = present if present in properties else next((k for k in group if k in properties), present)
         val = params[present]
         prop_schema = properties.get(target) if isinstance(properties.get(target), dict) else {}
         enum_vals = prop_schema.get("enum") if isinstance(prop_schema.get("enum"), list) else None
@@ -349,9 +364,10 @@ def run_monid_xhs(
 
     state = str(data.get("status") or "")
     cost = _ceil_micro_usd(data.get("cost"))
-    if cost is not None and cost > MAX_CALL_MICRO_USD:
+    max_micro = _endpoint_max_micro_usd(provider, endpoint)
+    if cost is not None and cost > max_micro:
         service.update_api_call(call_id, status="failed", cost_micro_usd=cost, remote_run_id=remote_id)
-        return {"ok": False, "reason": "上游账单超过单次 0.01 美元安全上限，已中止调用"}
+        return {"ok": False, "reason": "上游账单超过单次安全上限，已中止调用"}
 
     provider_resp = data.get("providerResponse") if isinstance(data.get("providerResponse"), dict) else {}
     provider_http = provider_resp.get("httpStatus")
@@ -503,6 +519,7 @@ def _extract_images(raw: dict[str, Any]) -> list[str]:
         or raw.get("image_list")
         or raw.get("images_list")
         or raw.get("image_urls")
+        or raw.get("noteImages")
         or []
     )
     if isinstance(candidates, list):
@@ -511,14 +528,19 @@ def _extract_images(raw: dict[str, Any]) -> list[str]:
             if isinstance(item, str):
                 u = item.strip()
             elif isinstance(item, dict):
+                info_first = (
+                    item.get("info_list", [{}])[0].get("url")
+                    if isinstance(item.get("info_list"), list) and item.get("info_list") and isinstance(item["info_list"][0], dict)
+                    else ""
+                )
                 u = str(
                     item.get("url_size_large")
                     or item.get("url_default")
+                    or item.get("imageUrl")
                     or item.get("url")
                     or item.get("original")
-                    or item.get("info_list", [{}])[0].get("url")
-                    if isinstance(item.get("info_list"), list) and item.get("info_list")
-                    else item.get("url_size_large") or item.get("url_default") or item.get("url") or ""
+                    or info_first
+                    or ""
                 ).strip()
             if u.startswith(("http://", "https://")) and u not in urls:
                 urls.append(u)
@@ -526,7 +548,7 @@ def _extract_images(raw: dict[str, Any]) -> list[str]:
 
 
 def _extract_video_url(raw: dict[str, Any]) -> str:
-    for key in ("video_url", "video_play_url", "media_url"):
+    for key in ("video_url", "videoUrl", "video_play_url", "media_url"):
         val = str(raw.get(key) or "").strip()
         if val.startswith(("http://", "https://")):
             return val
@@ -579,20 +601,24 @@ def _normalize_xhs_note(
     if not isinstance(raw_input, dict):
         return None
     raw = raw_input.get("note") if isinstance(raw_input.get("note"), dict) else raw_input
+    if isinstance(raw_input.get("noteInfo"), dict):
+        raw = {**raw_input, **raw_input["noteInfo"]}
     if isinstance(raw.get("note_card"), dict):
         card = raw["note_card"]
         raw = {**raw, **card}
 
     nid = str(
         raw.get("note_id")
+        or raw.get("noteId")
         or raw.get("id")
         or raw_input.get("note_id")
+        or raw_input.get("noteId")
         or raw_input.get("id")
         or ""
     ).strip().lower()
     if not XHS_HEX_ID_RE.fullmatch(nid):
         # Try extracting from url field
-        u_raw = str(raw.get("url") or raw.get("note_url") or "").strip()
+        u_raw = str(raw.get("url") or raw.get("note_url") or raw.get("noteLink") or "").strip()
         m = re.search(r"/([0-9a-fA-F]{24})(?:[/?#]|$)", u_raw)
         if m:
             nid = m.group(1).lower()
@@ -600,7 +626,11 @@ def _normalize_xhs_note(
         return None
 
     user_obj = (
-        raw.get("author")
+        raw.get("userInfo")
+        if isinstance(raw.get("userInfo"), dict)
+        else raw_input.get("userInfo")
+        if isinstance(raw_input.get("userInfo"), dict)
+        else raw.get("author")
         if isinstance(raw.get("author"), dict)
         else raw.get("user")
         if isinstance(raw.get("user"), dict)
@@ -609,17 +639,21 @@ def _normalize_xhs_note(
     fb = fallback_user or {}
     user_id = str(
         user_obj.get("user_id")
+        or user_obj.get("userId")
         or user_obj.get("userid")
         or user_obj.get("id")
         or raw.get("author_id")
+        or raw.get("authorUserId")
         or raw.get("user_id")
         or fb.get("user_id")
         or ""
     ).strip().lower()
     nickname = strip_html(
         user_obj.get("nickname")
+        or user_obj.get("nickName")
         or user_obj.get("name")
         or raw.get("author_name")
+        or raw.get("authorNickname")
         or raw.get("nickname")
         or fb.get("nickname")
         or ""
@@ -628,6 +662,7 @@ def _normalize_xhs_note(
         user_obj.get("red_id")
         or user_obj.get("redId")
         or raw.get("author_red_id")
+        or raw.get("authorRedId")
         or raw.get("red_id")
         or fb.get("red_id")
         or ""
@@ -638,14 +673,23 @@ def _normalize_xhs_note(
         or user_obj.get("images")
         or user_obj.get("image")
         or raw.get("avatar_url")
+        or raw.get("authorImage")
         or fb.get("avatar_url")
         or ""
     ).strip()
+    author_followers = _safe_int(
+        user_obj.get("fansNum") if user_obj.get("fansNum") is not None else
+        user_obj.get("follower_count") if user_obj.get("follower_count") is not None else
+        user_obj.get("fans") if user_obj.get("fans") is not None else
+        raw.get("author_follower_count") if raw.get("author_follower_count") is not None else
+        raw.get("fansNum")
+    )
 
     title = strip_html(raw.get("title") or raw.get("display_title") or "")
     body = strip_html(
         raw.get("body")
         or raw.get("desc")
+        or raw.get("description")
         or raw.get("content")
         or raw.get("excerpt")
         or raw.get("text")
@@ -654,8 +698,14 @@ def _normalize_xhs_note(
     if not title and body:
         title = body.splitlines()[0][:80]
 
-    raw_type = str(raw.get("type") or raw.get("note_type") or raw.get("content_type") or "").lower()
-    is_video_flag = raw.get("is_video") is True or str(raw.get("is_video") or "").lower() == "true"
+    raw_type = str(raw.get("type") or raw.get("note_type") or raw.get("noteType") or raw.get("content_type") or "").lower()
+    is_video_flag = (
+        raw.get("is_video") is True
+        or str(raw.get("is_video") or "").lower() == "true"
+        or raw.get("noteType") == 2
+        or raw_type == "2"
+        or _safe_int(raw.get("videoDuration")) > 0
+    )
     video_url = _extract_video_url(raw)
     note_type = "video" if (is_video_flag or raw_type in {"video", "视频", "视频笔记"} or bool(video_url)) else "normal"
 
@@ -666,13 +716,15 @@ def _normalize_xhs_note(
     elif isinstance(raw.get("cover"), str):
         cover = raw["cover"].strip()
     if not cover:
-        cover = str(raw.get("cover_url") or raw.get("image_url") or "").strip()
+        cover = str(raw.get("cover_url") or raw.get("image_url") or raw.get("image") or "").strip()
     cover_url = cover or (images[0] if images else "")
 
     interact = raw.get("interact_info") if isinstance(raw.get("interact_info"), dict) else {}
     counts = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
     like_count = _safe_int(
         raw.get("like_count") if raw.get("like_count") is not None else
+        raw.get("likeNum") if raw.get("likeNum") is not None else
+        raw.get("likeCount") if raw.get("likeCount") is not None else
         raw.get("likes") if raw.get("likes") is not None else
         raw.get("liked_count") if raw.get("liked_count") is not None else
         interact.get("liked_count") if interact.get("liked_count") is not None else
@@ -680,6 +732,8 @@ def _normalize_xhs_note(
     )
     collect_count = _safe_int(
         raw.get("collect_count") if raw.get("collect_count") is not None else
+        raw.get("favNum") if raw.get("favNum") is not None else
+        raw.get("collectCount") if raw.get("collectCount") is not None else
         raw.get("saves") if raw.get("saves") is not None else
         raw.get("collected_count") if raw.get("collected_count") is not None else
         interact.get("collected_count") if interact.get("collected_count") is not None else
@@ -687,6 +741,8 @@ def _normalize_xhs_note(
     )
     comment_count = _safe_int(
         raw.get("comments") if not isinstance(raw.get("comments"), list) and raw.get("comments") is not None else
+        raw.get("cmtNum") if raw.get("cmtNum") is not None else
+        raw.get("commentCount") if raw.get("commentCount") is not None else
         raw.get("comments_count") if raw.get("comments_count") is not None else
         raw.get("comment_count") if raw.get("comment_count") is not None else
         interact.get("comment_count") if interact.get("comment_count") is not None else
@@ -694,14 +750,20 @@ def _normalize_xhs_note(
     )
     share_count = _safe_int(
         raw.get("shares") if raw.get("shares") is not None else
+        raw.get("shareCount") if raw.get("shareCount") is not None else
         raw.get("shared_count") if raw.get("shared_count") is not None else
         raw.get("share_count") if raw.get("share_count") is not None else
         interact.get("share_count") if interact.get("share_count") is not None else
         counts.get("shares")
     )
+    read_count = _safe_int(
+        raw.get("readNum") if raw.get("readNum") is not None else
+        raw.get("read_count") if raw.get("read_count") is not None else
+        raw.get("view_count")
+    )
 
-    xsec_token = str(raw.get("xsec_token") or raw_input.get("xsec_token") or "").strip()
-    raw_url = str(raw.get("url") or raw.get("note_url") or "").strip()
+    xsec_token = str(raw.get("xsec_token") or raw.get("xsecToken") or raw_input.get("xsec_token") or "").strip()
+    raw_url = str(raw.get("url") or raw.get("note_url") or raw.get("noteLink") or "").strip()
     if raw_url.startswith(("http://", "https://")) and "xiaohongshu.com" in raw_url:
         if not xsec_token:
             qs = parse_qs(urlsplit(raw_url).query)
@@ -715,7 +777,9 @@ def _normalize_xhs_note(
     share_info = raw.get("share_info") if isinstance(raw.get("share_info"), dict) else {}
     share_url = fallback_share_url or str(share_info.get("link") or "").strip()
     publish_time = format_timestamp(
-        raw.get("posted_at")
+        raw.get("notePublishTime")
+        or raw.get("posted_at")
+        or raw.get("createdUtc")
         or raw.get("time")
         or raw.get("publish_time")
         or raw.get("published_at")
@@ -750,6 +814,8 @@ def _normalize_xhs_note(
         "collect_count": collect_count,
         "comment_count": comment_count,
         "share_count": share_count,
+        "read_count": read_count,
+        "author_followers": author_followers,
         "source_provider": provider,
         "source_mode": source_mode,
         "fetched_at": stamp(),
@@ -764,13 +830,13 @@ def _extract_note_items(output: Any) -> list[dict[str, Any]]:
             return [x for x in data[0]["note_list"] if isinstance(x, dict)]
         return [x for x in data if isinstance(x, dict)]
     if isinstance(data, dict):
-        for key in ("items", "notes", "posts", "results", "note_list"):
+        for key in ("items", "notes", "posts", "results", "note_list", "noteList"):
             arr = data.get(key)
             if isinstance(arr, list):
                 return [x for x in arr if isinstance(x, dict)]
-            if isinstance(arr, dict) and any(k in arr for k in ("note_id", "id", "note", "note_card", "text", "desc", "body")):
+            if isinstance(arr, dict) and any(k in arr for k in ("note_id", "noteId", "id", "note", "noteInfo", "note_card", "text", "desc", "body")):
                 return [arr]
-        if any(k in data for k in ("note_id", "id", "note", "note_card", "text", "desc", "body")):
+        if any(k in data for k in ("note_id", "noteId", "id", "note", "noteInfo", "note_card", "text", "desc", "body")):
             return [data]
     return []
 
@@ -855,11 +921,37 @@ def _parse_json_list(raw: Any) -> list[Any]:
     return []
 
 
+def _note_age_days(publish_time_str: Any, now_dt: datetime | None = None) -> float | None:
+    raw = str(publish_time_str or "").strip()
+    if not raw:
+        return None
+    ref = now_dt or datetime.now(CN_TZ)
+    dt: datetime | None = None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(raw[:19], fmt).replace(tzinfo=CN_TZ)
+            break
+        except ValueError:
+            continue
+    if dt is None:
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = parsed.astimezone(CN_TZ) if parsed.tzinfo else parsed.replace(tzinfo=CN_TZ)
+        except ValueError:
+            return None
+    return round(max(0.0, (ref - dt).total_seconds() / 86400.0), 2)
+
+
 def _public_note_view(row: dict[str, Any], *, include_full: bool = False) -> dict[str, Any]:
     tags = _parse_json_list(row.get("tags_json", row.get("tags")))
     images = _parse_json_list(row.get("images_json", row.get("images")))
     comments = _parse_json_list(row.get("comments_json", row.get("comments")))
     content = str(row.get("content") or "")
+    likes = int(row.get("like_count") or 0)
+    saves = int(row.get("collect_count") or 0)
+    reads = int(row.get("read_count") or 0)
+    followers = int(row.get("author_followers") or 0)
+    pub_str = row.get("publish_time") or ""
     out = {
         "note_id": row["note_id"],
         "note_type": row.get("note_type") or "normal",
@@ -868,18 +960,23 @@ def _public_note_view(row: dict[str, Any], *, include_full: bool = False) -> dic
         "user_id": row.get("user_id") or "",
         "nickname": row.get("nickname") or "",
         "red_id": row.get("red_id") or "",
+        "author_followers": followers,
         "title": row.get("title") or "",
         "content": content if include_full else content[:600],
         "has_full_text": bool(row.get("has_full_text")),
         "tags": tags,
         "image_count": len(images),
         "cover_url": row.get("cover_url") or (images[0] if images else ""),
-        "publish_time": row.get("publish_time") or "",
+        "publish_time": pub_str,
+        "age_days": _note_age_days(pub_str),
         "ip_location": row.get("ip_location") or "",
-        "like_count": int(row.get("like_count") or 0),
-        "collect_count": int(row.get("collect_count") or 0),
+        "like_count": likes,
+        "collect_count": saves,
         "comment_count": int(row.get("comment_count") or 0),
         "share_count": int(row.get("share_count") or 0),
+        "read_count": reads,
+        "like_to_follower_ratio": round(likes / followers, 3) if followers > 0 else 0.0,
+        "save_to_follower_ratio": round(saves / followers, 3) if followers > 0 else 0.0,
         "source_provider": row.get("source_provider") or "",
         "source_mode": row.get("source_mode") or "",
         "fetched_at": row.get("fetched_at") or "",
@@ -917,6 +1014,11 @@ def _upsert_xhs_note(db: Any, note: dict[str, Any], *, include_full: bool = Fals
     xsec_token = note["xsec_token"] or str(existing.get("xsec_token") or "")
     url_val = note["url"] if note["xsec_token"] else (str(existing.get("url") or "") if existing.get("xsec_token") else note["url"])
 
+    new_reads = int(note.get("read_count") or 0)
+    prev_reads = int(existing.get("read_count") or 0)
+    new_followers = int(note.get("author_followers") or 0)
+    prev_followers = int(existing.get("author_followers") or 0)
+
     record = {
         "note_id": note["note_id"],
         "note_type": note["note_type"] or existing.get("note_type") or "normal",
@@ -941,6 +1043,8 @@ def _upsert_xhs_note(db: Any, note: dict[str, Any], *, include_full: bool = Fals
         "collect_count": max(int(note["collect_count"]), int(existing.get("collect_count") or 0)) if not new_full else int(note["collect_count"]),
         "comment_count": max(int(note["comment_count"]), int(existing.get("comment_count") or 0)) if not new_full else int(note["comment_count"]),
         "share_count": max(int(note["share_count"]), int(existing.get("share_count") or 0)) if not new_full else int(note["share_count"]),
+        "read_count": max(new_reads, prev_reads),
+        "author_followers": new_followers if new_followers > 0 else prev_followers,
         "source_provider": note["source_provider"] or str(existing.get("source_provider") or ""),
         "source_mode": note["source_mode"] or str(existing.get("source_mode") or ""),
         "fetched_at": note["fetched_at"],
@@ -951,8 +1055,9 @@ def _upsert_xhs_note(db: Any, note: dict[str, Any], *, include_full: bool = Fals
                note_id, note_type, url, share_url, xsec_token, user_id, nickname, red_id, avatar_url,
                title, content, has_full_text, tags_json, images_json, video_url, cover_url, comments_json,
                publish_time, ip_location, like_count, collect_count, comment_count, share_count,
+               read_count, author_followers,
                source_provider, source_mode, fetched_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             record["note_id"],
             record["note_type"],
@@ -977,6 +1082,8 @@ def _upsert_xhs_note(db: Any, note: dict[str, Any], *, include_full: bool = Fals
             record["collect_count"],
             record["comment_count"],
             record["share_count"],
+            record["read_count"],
+            record["author_followers"],
             record["source_provider"],
             record["source_mode"],
             record["fetched_at"],
@@ -1034,6 +1141,14 @@ def _get_cached_xhs_profile(service: public_collection.Collection, query_name: s
 
 # ── Public Operations (Used by FastAPI Routes & MCP Server) ──────────────────
 
+_ARCHIVE_SORT_SQL = {
+    "latest": "publish_time DESC, fetched_at DESC",
+    "hot": "like_count DESC, collect_count DESC, publish_time DESC",
+    "most_saved": "collect_count DESC, like_count DESC, publish_time DESC",
+    "most_read": "read_count DESC, like_count DESC, publish_time DESC",
+}
+
+
 def list_archived_xhs_notes(
     service: public_collection.Collection,
     *,
@@ -1042,6 +1157,10 @@ def list_archived_xhs_notes(
     note_type: str = "",
     has_full_text_only: bool = False,
     include_content: bool = False,
+    sort: str = "latest",
+    min_likes: int = 0,
+    min_saves: int = 0,
+    max_publish_days: int = 0,
     limit: int = 20,
 ) -> dict[str, Any]:
     service.setup()
@@ -1050,12 +1169,15 @@ def list_archived_xhs_notes(
     c_clean = creator.strip()
     q_clean = query.strip()
     t_clean = note_type.strip().lower()
+    order_sql = _ARCHIVE_SORT_SQL.get(sort.strip().lower(), _ARCHIVE_SORT_SQL["latest"])
 
     if c_clean:
         clauses.append("(LOWER(nickname) LIKE ? OR LOWER(user_id) = ? OR LOWER(red_id) = ?)")
         params.extend([f"%{c_clean.lower()}%", c_clean.lower(), c_clean.lower()])
     if q_clean:
-        for token in q_clean.split()[:6]:
+        for token in re.split(r"[\s,，]+", q_clean)[:6]:
+            if not token:
+                continue
             clauses.append("(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(nickname) LIKE ?)")
             pat = f"%{token.lower()}%"
             params.extend([pat, pat, pat, pat])
@@ -1064,6 +1186,19 @@ def list_archived_xhs_notes(
         params.append(t_clean)
     if has_full_text_only:
         clauses.append("has_full_text = 1")
+    if int(min_likes or 0) > 0:
+        clauses.append("like_count >= ?")
+        params.append(int(min_likes))
+    if int(min_saves or 0) > 0:
+        clauses.append("collect_count >= ?")
+        params.append(int(min_saves))
+    if int(max_publish_days or 0) > 0:
+        cutoff = datetime.fromtimestamp(
+            datetime.now(CN_TZ).timestamp() - int(max_publish_days) * 86400.0,
+            tz=CN_TZ,
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        clauses.append("publish_time >= ?")
+        params.append(cutoff)
 
     where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     capped_limit = max(1, min(200, int(limit)))
@@ -1071,7 +1206,7 @@ def list_archived_xhs_notes(
     with service.db() as db:
         total = db.execute(f"SELECT COUNT(*) FROM xhs_notes{where_sql}", tuple(params)).fetchone()[0]
         rows = db.execute(
-            f"SELECT * FROM xhs_notes{where_sql} ORDER BY publish_time DESC, fetched_at DESC LIMIT ?",
+            f"SELECT * FROM xhs_notes{where_sql} ORDER BY {order_sql} LIMIT ?",
             (*params, capped_limit),
         ).fetchall()
         creator_rows = db.execute(
@@ -1238,10 +1373,10 @@ def collect_xhs_creator(service: public_collection.Collection, creator: str) -> 
 
 
 _EI_SORT_MAP = {
-    "general": "general",
+    "general": "relevance",
     "latest": "newest",
-    "hot": "most_popular",
-    "most_saved": "most_saved",
+    "hot": "most_liked",
+    "most_saved": "most_collected",
     "most_commented": "most_commented",
 }
 _EI_DATE_MAP = {
@@ -1275,6 +1410,229 @@ _TH_TYPE_MAP = {
     "normal": "普通笔记",
     "video": "视频笔记",
 }
+_PGY_SEARCH_SORT_MAP = {
+    "general": "premium_imp_num",
+    "latest": "premium_read_num",
+    "hot": "premium_like_num",
+    "most_saved": "premium_fav_num",
+    "most_commented": "premium_cmt_num",
+}
+_PGY_SEARCH_WINDOW_MAP = {
+    "day": 3,
+    "week": 7,
+    "month": 30,
+    "half_year": 30,
+    "all": 30,
+}
+_PGY_BOARD_MAP = {
+    "hot": (1, "小红书热门"),
+    "product_seeding": (2, "产品种草"),
+    "ecommerce": (3, "电商推广"),
+    "sponsored": (4, "蒲公英合作"),
+    "lead_generation": (5, "客资收集"),
+    "ecommerce_hot": (6, "电商热门"),
+}
+_PGY_HOT_SORT_MAP = {
+    "likes": "premium_like_num",
+    "saves": "premium_fav_num",
+    "reads": "premium_read_num",
+    "impressions": "premium_imp_num",
+    "comments": "premium_cmt_num",
+    "engage_rate": "premium_engage_rate",
+}
+
+
+def _normalize_batch_keywords(raw: str) -> str:
+    tokens = [t.strip() for t in re.split(r"[,，;；、]+", str(raw or "").strip()) if t.strip()]
+    return ",".join(tokens)
+
+
+def _filter_post_items(
+    items: list[dict[str, Any]],
+    *,
+    min_likes: int = 0,
+    min_saves: int = 0,
+    max_publish_days: int = 0,
+    low_follower_viral_only: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    within_7d = 0
+    within_30d = 0
+    over_1000_likes = 0
+    max_likes = 0
+    max_saves = 0
+    max_reads = 0
+    filtered: list[dict[str, Any]] = []
+
+    for it in items:
+        likes = int(it.get("like_count") or 0)
+        saves = int(it.get("collect_count") or 0)
+        reads = int(it.get("read_count") or 0)
+        followers = int(it.get("author_followers") or 0)
+        age = it.get("age_days")
+        if isinstance(age, (int, float)):
+            if age <= 7.5:
+                within_7d += 1
+            if age <= 30.5:
+                within_30d += 1
+        if likes >= 1000:
+            over_1000_likes += 1
+        max_likes = max(max_likes, likes)
+        max_saves = max(max_saves, saves)
+        max_reads = max(max_reads, reads)
+
+        if min_likes > 0 and likes < min_likes:
+            continue
+        if min_saves > 0 and saves < min_saves:
+            continue
+        if max_publish_days > 0 and isinstance(age, (int, float)) and age > float(max_publish_days) + 0.5:
+            continue
+        if low_follower_viral_only:
+            is_low_fan_hit = (
+                (followers > 0 and (likes >= followers * 0.3 or saves >= followers * 0.3))
+                or (0 < followers <= 10_000 and (likes >= 100 or saves >= 100 or reads >= 3000))
+            )
+            if not is_low_fan_hit:
+                continue
+        filtered.append(it)
+
+    stats = {
+        "raw_fetched_count": len(items),
+        "matched_count": len(filtered),
+        "published_within_7d_count": within_7d,
+        "published_within_30d_count": within_30d,
+        "over_1000_likes_count": over_1000_likes,
+        "max_likes_in_batch": max_likes,
+        "max_saves_in_batch": max_saves,
+        "max_reads_in_batch": max_reads,
+    }
+    return filtered, stats
+
+
+def discover_xhs_hot_notes(
+    service: public_collection.Collection,
+    *,
+    keywords: str = "",
+    board: str = "hot",
+    window_days: int = 7,
+    sort: str = "likes",
+    category: str = "",
+    note_type: str = "all",
+    max_publish_days: int = 0,
+    min_likes: int = 0,
+    min_saves: int = 0,
+    low_follower_viral_only: bool = False,
+    page: int = 1,
+) -> dict[str, Any]:
+    """Discover recent viral Xiaohongshu notes via Pugongying Content Square (supports 3/7/14/30d window & batch keywords)."""
+    kw = _normalize_batch_keywords(keywords)
+    if len(kw) > 100 or re.search(r"[\x00-\x1f\x7f]", kw):
+        raise HTTPException(422, "搜索关键词总长度不能超过 100 字（支持英文逗号分隔多词）")
+    if board not in _PGY_BOARD_MAP:
+        raise HTTPException(422, f"不支持的榜单类型：{board}")
+    if int(window_days) not in {3, 7, 14, 30}:
+        raise HTTPException(422, "热点统计窗口 window_days 仅支持 3、7、14 或 30 天")
+    if sort not in _PGY_HOT_SORT_MAP:
+        raise HTTPException(422, f"不支持的排序指标：{sort}")
+    if note_type not in {"all", "normal", "video"}:
+        raise HTTPException(422, "笔记类型筛选参数无效")
+    page_num = max(1, min(3, int(page or 1)))
+    if not monid_configured():
+        raise HTTPException(503, missing_monid_key_reason("小红书"))
+
+    biz_type, board_label = _PGY_BOARD_MAP[board]
+    pgy_body: dict[str, Any] = {
+        "biz_type": biz_type,
+        "date_range": int(window_days),
+        "order_by": _PGY_HOT_SORT_MAP[sort],
+        "page_num": page_num,
+        "page_size": 34,
+    }
+    if kw:
+        pgy_body["search_word"] = kw
+    if note_type == "normal":
+        pgy_body["note_type"] = 1
+    elif note_type == "video":
+        pgy_body["note_type"] = 2
+
+    cat = str(category or "").strip()
+    if cat:
+        if len(cat) > 60 or re.search(r"[\x00-\x1f\x7f]", cat):
+            raise HTTPException(422, "类目参数无效")
+        if biz_type == 1:
+            pgy_body["category"] = cat if "#" in cat else f"内容类目#{cat}"
+        else:
+            pgy_body["industry"] = cat
+
+    res = run_monid_xhs(service, "xhs_pgy_hot_square", PROVIDER_TIKHUB, EP_TH_PGY_SQUARE, pgy_body)
+    used_provider = PROVIDER_TIKHUB
+    source_mode = f"pgy_hot_{window_days}d"
+    cost_cents = float(res.get("cost_cents") or 0)
+
+    if not res.get("ok") and kw and not res.get("missing_key") and not res.get("budget_exhausted"):
+        first_kw = kw.split(",")[0].strip()
+        res = run_monid_xhs(
+            service,
+            "xhs_pgy_hot_square",
+            PROVIDER_EVERYINFRA,
+            EP_EI_PGY_SQUARE,
+            {"keyword": first_kw},
+        )
+        used_provider = PROVIDER_EVERYINFRA
+        source_mode = "pgy_hot_fallback"
+        cost_cents += float(res.get("cost_cents") or 0)
+
+    if not res.get("ok"):
+        status_code = 503 if res.get("missing_key") else 502
+        raise HTTPException(status_code, str(res.get("reason") or "小红书近期热门爆文榜查询未完成"))
+
+    raw_items = _extract_note_items(res.get("output"))
+    saved_items: list[dict[str, Any]] = []
+    with service.db() as db:
+        for raw_n in raw_items:
+            norm_n = _normalize_xhs_note(
+                raw_n,
+                provider=used_provider,
+                source_mode=source_mode,
+                is_full_detail=False,
+            )
+            if norm_n:
+                saved_items.append(_upsert_xhs_note(db, norm_n, include_full=False))
+
+    if sort == "likes":
+        saved_items.sort(key=lambda x: (int(x.get("like_count") or 0), int(x.get("collect_count") or 0)), reverse=True)
+    elif sort == "saves":
+        saved_items.sort(key=lambda x: (int(x.get("collect_count") or 0), int(x.get("like_count") or 0)), reverse=True)
+    elif sort == "reads":
+        saved_items.sort(key=lambda x: (int(x.get("read_count") or 0), int(x.get("like_count") or 0)), reverse=True)
+    elif sort == "comments":
+        saved_items.sort(key=lambda x: (int(x.get("comment_count") or 0), int(x.get("like_count") or 0)), reverse=True)
+
+    filtered_items, stats = _filter_post_items(
+        saved_items,
+        min_likes=max(0, int(min_likes or 0)),
+        min_saves=max(0, int(min_saves or 0)),
+        max_publish_days=max(0, int(max_publish_days or 0)),
+        low_follower_viral_only=bool(low_follower_viral_only),
+    )
+
+    return {
+        "ok": True,
+        "board": board,
+        "board_label": board_label,
+        "keywords": kw,
+        "window_days": int(window_days),
+        "window_meaning": (
+            f"小红书蒲公英「{board_label}」近 {int(window_days)} 日真实起量热门榜"
+            + (f"（并已按真实发布时间严格过滤 <= {int(max_publish_days)} 天新发笔记）" if int(max_publish_days or 0) > 0 else "（每条均带精确 publish_time 与 age_days，既有新发爆款也含近几日重新起量的长尾高藏帖）")
+        ),
+        "sort": sort,
+        "provider": used_provider,
+        "source_mode": source_mode,
+        "fetched_count": len(filtered_items),
+        "cost_cents": round(cost_cents, 4),
+        "stats": stats,
+        "items": filtered_items,
+    }
 
 
 def search_xhs_by_keyword(
@@ -1284,6 +1642,9 @@ def search_xhs_by_keyword(
     sort: str = "general",
     note_type: str = "all",
     publish_time: str = "all",
+    min_likes: int = 0,
+    min_saves: int = 0,
+    max_publish_days: int = 0,
 ) -> dict[str, Any]:
     kw = str(keyword or "").strip()
     if not 1 <= len(kw) <= 100 or re.search(r"[\x00-\x1f\x7f]", kw):
@@ -1307,8 +1668,29 @@ def search_xhs_by_keyword(
 
     res = run_monid_xhs(service, "xhs_search_notes", PROVIDER_EVERYINFRA, EP_EI_SEARCH, ei_params)
     used_provider = PROVIDER_EVERYINFRA
+    source_mode = "keyword_search"
     cost_cents = float(res.get("cost_cents") or 0)
 
+    # Fallback 1: TikHub Pugongying Content Square (stable ~6s, 34 hot notes/call with real read_count & fans)
+    if not res.get("ok") and not res.get("missing_key") and not res.get("budget_exhausted"):
+        pgy_body: dict[str, Any] = {
+            "biz_type": 1,
+            "date_range": _PGY_SEARCH_WINDOW_MAP[publish_time],
+            "order_by": _PGY_SEARCH_SORT_MAP[sort],
+            "search_word": _normalize_batch_keywords(kw),
+            "page_num": 1,
+            "page_size": 34,
+        }
+        if note_type == "normal":
+            pgy_body["note_type"] = 1
+        elif note_type == "video":
+            pgy_body["note_type"] = 2
+        res = run_monid_xhs(service, "xhs_search_notes", PROVIDER_TIKHUB, EP_TH_PGY_SQUARE, pgy_body)
+        used_provider = PROVIDER_TIKHUB
+        source_mode = "pgy_hot_search_fallback"
+        cost_cents += float(res.get("cost_cents") or 0)
+
+    # Fallback 2: TikHub app_v2 search_notes
     if not res.get("ok") and not res.get("missing_key") and not res.get("budget_exhausted"):
         th_params = {
             "keyword": kw,
@@ -1319,6 +1701,20 @@ def search_xhs_by_keyword(
         }
         res = run_monid_xhs(service, "xhs_search_notes", PROVIDER_TIKHUB, EP_TH_SEARCH_NOTES, th_params)
         used_provider = PROVIDER_TIKHUB
+        source_mode = "app_v2_search_fallback"
+        cost_cents += float(res.get("cost_cents") or 0)
+
+    # Fallback 3: EveryInfra Pugongying Content Square
+    if not res.get("ok") and not res.get("missing_key") and not res.get("budget_exhausted"):
+        res = run_monid_xhs(
+            service,
+            "xhs_search_notes",
+            PROVIDER_EVERYINFRA,
+            EP_EI_PGY_SQUARE,
+            {"keyword": kw.split(",")[0].strip()},
+        )
+        used_provider = PROVIDER_EVERYINFRA
+        source_mode = "ei_pgy_search_fallback"
         cost_cents += float(res.get("cost_cents") or 0)
 
     if not res.get("ok"):
@@ -1332,19 +1728,37 @@ def search_xhs_by_keyword(
             norm_n = _normalize_xhs_note(
                 raw_n,
                 provider=used_provider,
-                source_mode="keyword_search",
+                source_mode=source_mode,
                 is_full_detail=False,
             )
             if norm_n:
                 saved_items.append(_upsert_xhs_note(db, norm_n, include_full=False))
 
+    if sort == "latest":
+        saved_items.sort(key=lambda x: str(x.get("publish_time") or ""), reverse=True)
+    elif sort == "hot":
+        saved_items.sort(key=lambda x: (int(x.get("like_count") or 0), int(x.get("collect_count") or 0)), reverse=True)
+    elif sort == "most_saved":
+        saved_items.sort(key=lambda x: (int(x.get("collect_count") or 0), int(x.get("like_count") or 0)), reverse=True)
+    elif sort == "most_commented":
+        saved_items.sort(key=lambda x: (int(x.get("comment_count") or 0), int(x.get("like_count") or 0)), reverse=True)
+
+    filtered_items, stats = _filter_post_items(
+        saved_items,
+        min_likes=max(0, int(min_likes or 0)),
+        min_saves=max(0, int(min_saves or 0)),
+        max_publish_days=max(0, int(max_publish_days or 0)),
+    )
+
     return {
         "ok": True,
         "keyword": kw,
         "provider": used_provider,
-        "fetched_count": len(saved_items),
+        "source_mode": source_mode,
+        "fetched_count": len(filtered_items),
         "cost_cents": round(cost_cents, 4),
-        "items": saved_items,
+        "stats": stats,
+        "items": filtered_items,
     }
 
 
@@ -1789,6 +2203,23 @@ class SearchXhsPayload(BaseModel):
     sort: str = Field(default="general")
     note_type: str = Field(default="all")
     publish_time: str = Field(default="all")
+    min_likes: int = Field(default=0, ge=0)
+    min_saves: int = Field(default=0, ge=0)
+    max_publish_days: int = Field(default=0, ge=0, le=3650)
+
+
+class DiscoverXhsHotPayload(BaseModel):
+    keywords: str = Field(default="", max_length=100)
+    board: str = Field(default="hot")
+    window_days: int = Field(default=7)
+    sort: str = Field(default="likes")
+    category: str = Field(default="", max_length=60)
+    note_type: str = Field(default="all")
+    max_publish_days: int = Field(default=0, ge=0, le=3650)
+    min_likes: int = Field(default=0, ge=0)
+    min_saves: int = Field(default=0, ge=0)
+    low_follower_viral_only: bool = Field(default=False)
+    page: int = Field(default=1, ge=1, le=3)
 
 
 class FetchXhsDetailPayload(BaseModel):
@@ -1857,6 +2288,27 @@ def post_search_xhs(payload: SearchXhsPayload):
         sort=payload.sort,
         note_type=payload.note_type,
         publish_time=payload.publish_time,
+        min_likes=payload.min_likes,
+        min_saves=payload.min_saves,
+        max_publish_days=payload.max_publish_days,
+    )
+
+
+@router.post("/discover-hot")
+def post_discover_xhs_hot(payload: DiscoverXhsHotPayload):
+    return discover_xhs_hot_notes(
+        public_collection.store(),
+        keywords=payload.keywords,
+        board=payload.board,
+        window_days=payload.window_days,
+        sort=payload.sort,
+        category=payload.category,
+        note_type=payload.note_type,
+        max_publish_days=payload.max_publish_days,
+        min_likes=payload.min_likes,
+        min_saves=payload.min_saves,
+        low_follower_viral_only=payload.low_follower_viral_only,
+        page=payload.page,
     )
 
 
