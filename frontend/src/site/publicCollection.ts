@@ -99,6 +99,24 @@ export interface PublicSchedule {
 const usdAmount = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 })
 export function dollars(cents: number) { return usdAmount.format(cents / 100) + ' 美元' }
 
+export interface SponsoredQuota {
+  limit_micro_usd: number
+  used_micro_usd: number
+  pending_micro_usd: number
+  remaining_micro_usd: number
+  usage_synced?: boolean
+}
+
+export function validQuota(value: SponsoredQuota | null | undefined): value is SponsoredQuota {
+  if (!value || !Number.isSafeInteger(value.limit_micro_usd) || value.limit_micro_usd < 0) return false
+  return value.usage_synced === false || [value.used_micro_usd, value.pending_micro_usd, value.remaining_micro_usd]
+    .every(amount => Number.isSafeInteger(amount) && amount >= 0)
+}
+
+export function quotaAmount(microUsd: number) {
+  return dollars(microUsd / 10_000)
+}
+
 export interface PublicDetail extends PublicRun { results: PublicResult[] }
 export interface PublicArticle extends Provenance {
   id: string

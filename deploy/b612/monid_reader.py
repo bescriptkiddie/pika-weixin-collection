@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
-from http.client import HTTPSConnection, HTTPException
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ ENDPOINT = "/api/v1/wechat_mp/v2/fetch_article_detail_h5"
 UNIT_MICRO_USD = 10_000
 RUN_ID = re.compile(r"[a-zA-Z0-9_-]{4,128}")
 PROCESSING = {"PENDING", "QUEUED", "RUNNING", "PROCESSING", "STARTING", "CREATED", "IN_PROGRESS"}
+FINAL_STATES = frozenset({"COMPLETED", "SUCCEEDED", "FAILED", "ERROR", "CANCELLED", "CANCELED", "STOPPED", "TIMED_OUT"})
 MAX_RESPONSE_BYTES = 24 * 1024 * 1024
 ARTICLE_TIMEOUT = 110
 STATUS_TIMEOUT = 12
@@ -32,7 +33,45 @@ def member_monid_key_path() -> Path:
     return Path.home() / ".config" / "wxcollect" / "monid.key"
 
 
+def sponsored_member() -> bool:
+    # Explicit per-worker setting, never derived from a client or from an API key.
+    return not is_admin_workspace() and os.environ.get("WXCOLLECT_SPONSORED_MEMBER") == "1"
+
+
+def sponsored_limit_micro_usd() -> int:
+    """Read the current ceiling, never an allowance supplied by an MCP client."""
+    username = os.environ.get("WXCOLLECT_ACCOUNT", "")
+    if not sponsored_member() or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", username):
+        return 0
+    conn = HTTPConnection("127.0.0.1", 43140, timeout=1.5)
+    try:
+        conn.request("GET", "/internal/member-limit/" + username)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise OSError("allowance service unavailable")
+        cents = json.loads(response.read(1024))["limit_cents"]
+        if type(cents) is not int or not 0 <= cents <= 900_719_925_474:
+            raise OSError("invalid allowance")
+        return cents * 10_000
+    except (HTTPException, KeyError, ValueError, TypeError) as exc:
+        raise OSError("allowance lookup failed") from exc
+    finally:
+        conn.close()
+
+
+def final_receipt(data, run_id):
+    return data.get("runId") == run_id and data.get("status") in FINAL_STATES
+
+
+def budget_exhausted_reason() -> str:
+    if sponsored_member():
+        return "本次采集所需费用超过本轮上限或账号剩余额度。可调用 list_accounts 查看已用、待结算和可用金额，免费查库仍可用。"
+    return "本轮或今日/本月采集额度已达上限，已跳过付费请求"
+
+
 def system_monid_managed() -> bool:
+    if sponsored_member():
+        return True
     if not is_admin_workspace():
         return False
     env_path = os.environ.get("WXCOLLECT_MONID_KEY_FILE", "").strip()
@@ -42,6 +81,8 @@ def system_monid_managed() -> bool:
 
 
 def missing_monid_key_reason(platform_label: str = "实时数据") -> str:
+    if sponsored_member():
+        return "站主提供的采集服务暂不可用，请联系站主。免费查库仍可用。"
     if not is_admin_workspace():
         return (
             f"当前账号未开通或未配置自有采集密钥，无法发起{platform_label}付费实时抓取（不会消耗站点公共额度）。"
@@ -52,7 +93,14 @@ def missing_monid_key_reason(platform_label: str = "实时数据") -> str:
 
 def _key():
     candidates = []
-    if is_admin_workspace():
+    if sponsored_member():
+        # systemd supplies a read-only, service-scoped credential. Fail closed if
+        # the credential is missing, even if a former personal key remains.
+        directory = os.environ.get("CREDENTIALS_DIRECTORY", "")
+        if not directory or not Path(directory).is_absolute():
+            return ""
+        candidates.append(Path(directory) / "sponsored-monid")
+    elif is_admin_workspace():
         env_path = os.environ.get("WXCOLLECT_MONID_KEY_FILE")
         if env_path:
             candidates.append(Path(env_path))
@@ -208,7 +256,7 @@ def read_monid_article(account, candidate, *, deadline, before_submit, on_run_id
         return out
     key = _key()
     if not key:
-        out["reason"] = "当前站内账号未配置可用的 Monid 密钥"
+        out["reason"] = missing_monid_key_reason("公众号") if sponsored_member() else "当前站内账号未配置可用的 Monid 密钥"
         return out
     contract = {"provider": "tikhub", "endpoint": ENDPOINT}
     try:
@@ -259,7 +307,7 @@ def read_monid_article(account, candidate, *, deadline, before_submit, on_run_id
             out["reason"] = "Monid 回执与请求原链未匹配，费用待核对"
             return out
     state = data.get("status")
-    if state not in {"COMPLETED", "SUCCEEDED", "FAILED", "ERROR", "CANCELLED", "CANCELED", "STOPPED", "TIMED_OUT"}:
+    if state not in FINAL_STATES:
         out["reason"] = f"Monid 未返回最终任务回执（HTTP {code}），费用待核对"
         return out
     cost = _micro_usd(data.get("cost"))

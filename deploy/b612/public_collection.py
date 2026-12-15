@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 from hashlib import sha256
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -26,10 +27,14 @@ from pydantic import BaseModel, Field
 
 from public_discovery import article_identity, canonical_article, discover_articles, publisher_page
 from public_reader import read_wechat_article
-from monid_reader import PROCESSING as MONID_PROCESSING, _key as monid_api_key, _poll_status as monid_poll_status, monid_configured, read_monid_article
+from monid_reader import (
+    PROCESSING as MONID_PROCESSING, _key as monid_api_key, _poll_status as monid_poll_status,
+    final_receipt, monid_configured, read_monid_article, sponsored_limit_micro_usd, sponsored_member,
+)
 
 LIMIT = 8
 MAX_MONID_CENTS = 5
+_QUOTA_PUBLISH_LOCK = threading.Lock()
 DAILY_MONID_CENTS = int(os.environ.get("WXCOLLECT_DAILY_MONID_CENTS", "20"))
 MONTHLY_MONID_CENTS = int(os.environ.get("WXCOLLECT_MONTHLY_MONID_CENTS", "200"))
 CN_TZ = timezone(timedelta(hours=8))
@@ -119,6 +124,83 @@ def period_epoch_bounds(now_utc: datetime | None = None) -> tuple[int, int]:
     return int(day_start.timestamp()), int(month_start.timestamp())
 
 
+def _spend_summary(db, sponsored):
+    # One snapshot of both billing paths. Every reservation belongs to exactly
+    # one funding source; older, self-funded entries default to sponsored=0.
+    day, month = period_epoch_bounds()
+    day_eff, day_used, month_eff, month_used, used, pending = db.execute("""
+        WITH ledger(ts, cost, reserved) AS (
+            SELECT CAST(strftime('%s', r.created_at) AS INTEGER), s.monid_cost_micro_usd,
+                   s.monid_reserved_cents * 10000
+              FROM results s LEFT JOIN runs r ON r.id = s.run_id
+             WHERE s.sponsored = :sponsored AND s.monid_reserved_cents > 0
+            UNION ALL
+            SELECT CAST(strftime('%s', created_at) AS INTEGER), cost_micro_usd,
+                   COALESCE(reserved_micro_usd, reserved_cents * 10000)
+              FROM api_calls WHERE sponsored = :sponsored AND reserved_cents > 0
+        )
+        SELECT COALESCE(SUM(COALESCE(cost,reserved)) FILTER (WHERE ts >= :day), 0),
+               COALESCE(SUM(cost) FILTER (WHERE ts >= :day), 0),
+               COALESCE(SUM(COALESCE(cost,reserved)) FILTER (WHERE ts >= :month), 0),
+               COALESCE(SUM(cost) FILTER (WHERE ts >= :month), 0),
+               COALESCE(SUM(cost), 0),
+               COALESCE(SUM(reserved) FILTER (WHERE cost IS NULL), 0)
+          FROM ledger
+    """, {"sponsored": int(sponsored), "day": day, "month": month}).fetchone()
+    quota = None
+    if sponsored:
+        # Keep the period counters for older clients, but do not impose a
+        # smaller daily cap or grant new credit when a calendar period rolls.
+        # Read the current assignment inside the reservation transaction.
+        # Missing or unreadable assignments grant no paid access. Never discard
+        # pending charges or prior spend if the owner later lowers the limit.
+        try:
+            limit = sponsored_limit_micro_usd()
+        except OSError:
+            limit = 0
+        if type(limit) is not int or limit < 0:
+            limit = 0
+        day_limit = month_limit = limit // 10000
+        remaining = max(0, limit - used - pending)
+        quota = {
+            "limit_micro_usd": limit,
+            "used_micro_usd": used,
+            "pending_micro_usd": pending,
+            "remaining_micro_usd": remaining,
+        }
+    else:
+        day_limit = max(0, int(DAILY_MONID_CENTS))
+        month_limit = max(0, int(MONTHLY_MONID_CENTS))
+        remaining = max(0, min(day_limit * 10000 - day_eff, month_limit * 10000 - month_eff))
+    return {
+        "daily_limit_cents": day_limit,
+        "daily_used_cents": day_used / 10000.0,
+        "daily_effective_micro_usd": day_eff,
+        "monthly_limit_cents": month_limit,
+        "monthly_used_cents": month_used / 10000.0,
+        "monthly_effective_micro_usd": month_eff,
+        "effective_max_budget_cents": min(MAX_MONID_CENTS, remaining // 10000),
+        "sponsored_quota": quota,
+    }
+
+
+def sponsored_quota(db):
+    """Read the worker's current assigned total and its lifetime charges without writes."""
+    return _spend_summary(db, True)["sponsored_quota"]
+
+
+def _budget_block_reason(spend, amount):
+    quota = spend["sponsored_quota"]
+    if quota is not None:
+        if quota["remaining_micro_usd"] < amount:
+            return "站主提供的采集额度不足，已跳过付费调用。免费查询仍可使用。"
+    elif spend["daily_effective_micro_usd"] + amount > spend["daily_limit_cents"] * 10000:
+        return "今日 Monid 累计额度已达上限，已跳过付费调用"
+    elif spend["monthly_effective_micro_usd"] + amount > spend["monthly_limit_cents"] * 10000:
+        return "本月 Monid 累计额度已达上限，已跳过付费调用"
+    return ""
+
+
 class Collection:
     def __init__(self, data_dir, owner):
         self.root = Path(data_dir)
@@ -138,6 +220,18 @@ class Collection:
         try:
             with db:
                 yield db
+            # Only publish committed state. The first setup also refreshes a
+            # stale snapshot after restarts, even if migration was a no-op.
+            if (not self._initialized or db.total_changes) and os.environ.get("WXCOLLECT_AUDIT_DB"):
+                try:
+                    if sponsored_member():
+                        from audit import publish_sponsored_quota
+
+                        with _QUOTA_PUBLISH_LOCK:
+                            publish_sponsored_quota(self.owner, sponsored_quota(db))
+                except Exception:
+                    # A display failure must never invalidate a paid reservation.
+                    logging.getLogger(__name__).warning("Unable to refresh sponsored quota snapshot", exc_info=True)
         finally:
             db.close()
 
@@ -263,7 +357,10 @@ class Collection:
                 additions = {
                     "runs": {"live_candidate_count":"INTEGER", "mode":"TEXT NOT NULL DEFAULT 'youmind'", "source_status":"TEXT",
                              "monid_budget_cents":"INTEGER", "parent_run":"TEXT"},
-                    "results": {"found_in_current_search":"INTEGER", "body_source":"TEXT", "publisher":"TEXT",
+                    "api_calls": {"sponsored":"INTEGER NOT NULL DEFAULT 0",
+                                  "reserved_micro_usd":"INTEGER"},
+                    "results": {"sponsored":"INTEGER NOT NULL DEFAULT 0",
+                                "found_in_current_search":"INTEGER", "body_source":"TEXT", "publisher":"TEXT",
                                 "direct_attempted":"INTEGER", "discovery_provider":"TEXT", "historical_evidence_refreshed":"INTEGER",
                                 "direct_status":"TEXT", "direct_reason":"TEXT NOT NULL DEFAULT ''",
                                 "monid_reserved_cents":"INTEGER NOT NULL DEFAULT 0",
@@ -481,55 +578,10 @@ class Collection:
 
     def spend_summary(self, db=None):
         self.setup()
-        day_epoch, month_epoch = period_epoch_bounds()
-        sql = """
-            SELECT
-                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 10000) ELSE 0 END), 0)
-                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
-                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(c.cost_micro_usd, c.reserved_cents * 10000) ELSE 0 END), 0)
-                   FROM api_calls c WHERE c.reserved_cents > 0) AS day_reserved_micro,
-                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 0) ELSE 0 END), 0)
-                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
-                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(c.cost_micro_usd, 0) ELSE 0 END), 0)
-                   FROM api_calls c WHERE c.reserved_cents > 0) AS day_confirmed_micro,
-                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 10000) ELSE 0 END), 0)
-                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
-                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(c.cost_micro_usd, c.reserved_cents * 10000) ELSE 0 END), 0)
-                   FROM api_calls c WHERE c.reserved_cents > 0) AS month_reserved_micro,
-                (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', r.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(s.monid_cost_micro_usd, 0) ELSE 0 END), 0)
-                 FROM results s JOIN runs r ON r.id=s.run_id WHERE s.monid_reserved_cents > 0)
-                + (SELECT COALESCE(SUM(CASE WHEN COALESCE(CAST(strftime('%s', c.created_at) AS INTEGER), 0) >= ?
-                    THEN COALESCE(c.cost_micro_usd, 0) ELSE 0 END), 0)
-                   FROM api_calls c WHERE c.reserved_cents > 0) AS month_confirmed_micro
-        """
-        params = (day_epoch, day_epoch, day_epoch, day_epoch, month_epoch, month_epoch, month_epoch, month_epoch)
         if db is not None:
-            row = db.execute(sql, params).fetchone()
-        else:
-            with self.db() as conn:
-                row = conn.execute(sql, params).fetchone()
-        day_limit = max(0, int(DAILY_MONID_CENTS))
-        month_limit = max(0, int(MONTHLY_MONID_CENTS))
-        day_eff = row["day_reserved_micro"]
-        month_eff = row["month_reserved_micro"]
-        rem_day = max(0, (day_limit * 10000 - day_eff) // 10000)
-        rem_month = max(0, (month_limit * 10000 - month_eff) // 10000)
-        return {
-            "daily_limit_cents": day_limit,
-            "daily_used_cents": row["day_confirmed_micro"] / 10000.0,
-            "daily_effective_micro_usd": day_eff,
-            "monthly_limit_cents": month_limit,
-            "monthly_used_cents": row["month_confirmed_micro"] / 10000.0,
-            "monthly_effective_micro_usd": month_eff,
-            "effective_max_budget_cents": int(min(MAX_MONID_CENTS, rem_day, rem_month)),
-        }
+            return _spend_summary(db, sponsored_member())
+        with self.db() as conn:
+            return _spend_summary(conn, sponsored_member())
 
     def existing_verified_title_match(self, account: str, candidate_title: str, *, exclude_id: str = "") -> str:
         if len(clean_article_title(candidate_title)) < 6:
@@ -601,15 +653,16 @@ class Collection:
     def reconcile_unknown_api_calls(self, limit: int = 12) -> int:
         """Settle timed-out api_calls rows with a remote_run_id via $0 GET /v1/runs/{id} so $0 upstream errors free phantom reservations."""
         self.setup()
+        sponsored = sponsored_member()
         with self.db() as db:
             pending = db.execute(
                 """SELECT id, remote_run_id FROM api_calls
-                   WHERE cost_micro_usd IS NULL
-                     AND status IN ('unknown', 'submitted')
+                   WHERE cost_micro_usd IS NULL AND sponsored = ?
+                     AND (status IN ('unknown', 'submitted') OR sponsored=1)
                      AND remote_run_id IS NOT NULL
                      AND remote_run_id != ''
                    ORDER BY created_at DESC LIMIT ?""",
-                (max(1, min(30, int(limit))),),
+                (int(sponsored), max(1, min(30, int(limit)))),
             ).fetchall()
         if not pending:
             return 0
@@ -631,6 +684,8 @@ class Collection:
             state = str(data.get("status") or "")
             if state in MONID_PROCESSING or not state:
                 continue
+            if sponsored and not final_receipt(data, rid):
+                continue
             cost_obj = data.get("cost")
             settled_micro: int | None = None
             if isinstance(cost_obj, dict) and cost_obj.get("currency") == "USD" and cost_obj.get("value") is not None:
@@ -640,7 +695,7 @@ class Collection:
                         settled_micro = int(dec.to_integral_value(rounding=ROUND_CEILING))
                 except (ValueError, InvalidOperation):
                     settled_micro = None
-            if settled_micro is None and state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
+            if not sponsored and settled_micro is None and state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
                 settled_micro = 0
             if settled_micro is None:
                 continue
@@ -677,15 +732,15 @@ class Collection:
                 if not budget or (res_used + call_used + effective_cents) > (budget[0] or 0):
                     return None
             spend = self.spend_summary(db)
-            if (
-                spend["daily_effective_micro_usd"] + effective_micro > spend["daily_limit_cents"] * 10000
-                or spend["monthly_effective_micro_usd"] + effective_micro > spend["monthly_limit_cents"] * 10000
-            ):
+            if _budget_block_reason(spend, effective_micro):
                 return None
+            sponsored = spend["sponsored_quota"] is not None
             db.execute(
-                """INSERT INTO api_calls(id, run_id, kind, endpoint, reserved_cents, cost_micro_usd, remote_run_id, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, NULL, '', 'submitting', ?)""",
-                (call_id, run_id, kind, endpoint, effective_cents, stamp()),
+                """INSERT INTO api_calls(id, run_id, kind, endpoint, reserved_cents, cost_micro_usd, remote_run_id,
+                                         status, created_at, sponsored, reserved_micro_usd)
+                   VALUES (?, ?, ?, ?, ?, NULL, '', 'submitting', ?, ?, ?)""",
+                (call_id, run_id, kind, endpoint, effective_cents, stamp(), int(sponsored),
+                 effective_micro if sponsored else None),
             )
         return call_id
 
@@ -696,7 +751,7 @@ class Collection:
                    SET status=?,
                        cost_micro_usd=COALESCE(?, cost_micro_usd),
                        remote_run_id=CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE remote_run_id END
-                   WHERE id=?""",
+                   WHERE id=? AND (sponsored=0 OR cost_micro_usd IS NULL)""",
                 (status, cost_micro_usd, remote_run_id, remote_run_id, remote_run_id, call_id),
             )
 
@@ -711,17 +766,16 @@ class Collection:
             if not budget or (usage[0] + call_usage) >= budget[0] or (usage[1] or 0) > 10000 or self.previous_monid(db, account, aid, run):
                 return False
             spend = self.spend_summary(db)
-            if (spend["daily_effective_micro_usd"] + 10000 > spend["daily_limit_cents"] * 10000
-                    or spend["monthly_effective_micro_usd"] + 10000 > spend["monthly_limit_cents"] * 10000):
+            if _budget_block_reason(spend, 10000):
                 return False
-            return db.execute("""UPDATE results SET monid_reserved_cents=1,status='reading',monid_status='submitting',
+            return db.execute("""UPDATE results SET sponsored=?,monid_reserved_cents=1,status='reading',monid_status='submitting',
                 monid_reason='已预留 1 美分，正在提交',monid_cost_micro_usd=NULL WHERE run_id=? AND id=?
                 AND monid_reserved_cents=0 AND NOT EXISTS(SELECT 1 FROM articles WHERE account=? AND id=?)""",
-                (run,aid,account,aid)).rowcount == 1
+                (int(spend["sponsored_quota"] is not None),run,aid,account,aid)).rowcount == 1
 
     @staticmethod
     def previous_monid(db, account, aid, run):
-        return db.execute("""SELECT s.run_id,s.monid_run_id,s.monid_status,s.monid_cost_micro_usd FROM results s
+        return db.execute("""SELECT s.run_id,s.monid_run_id,s.monid_status,s.monid_cost_micro_usd,s.sponsored FROM results s
                 JOIN runs r ON r.id=s.run_id WHERE r.account=? AND s.id=? AND s.run_id!=?
                 AND s.monid_reserved_cents>0 AND (s.monid_cost_micro_usd IS NULL OR s.monid_cost_micro_usd>0
                 OR s.monid_status IN ('submitting','submitted','unknown')) ORDER BY r.rowid DESC LIMIT 1""",
@@ -770,9 +824,9 @@ class Collection:
                 if not owner:
                     raise HTTPException(404, "任务不存在")
                 rows = db.execute("""SELECT id,url,title,status,monid_status,monid_cost_micro_usd,monid_run_id FROM results
-                    WHERE run_id=? AND monid_reserved_cents=1 AND monid_run_id IS NOT NULL AND monid_run_id!=''
+                    WHERE run_id=? AND sponsored=? AND monid_reserved_cents=1 AND monid_run_id IS NOT NULL AND monid_run_id!=''
                     AND (monid_cost_micro_usd IS NULL OR monid_status IN ('unknown','submitting','submitted','failed','needs_review'))
-                    ORDER BY (monid_cost_micro_usd IS NULL) DESC,rowid LIMIT ?""",(run,LIMIT)).fetchall()
+                    ORDER BY (monid_cost_micro_usd IS NULL) DESC,rowid LIMIT ?""",(run,int(sponsored_member()),LIMIT)).fetchall()
             account = owner["account"]
             deadline = time.monotonic() + 75
             for row in rows:
@@ -802,6 +856,9 @@ class Collection:
         charge_run = run
         remote = None
         if previous:
+            if previous["sponsored"] != int(sponsored_member()):
+                self.skip_monid(run, aid, "此前已使用其他付费账号提交过该原链，未重复收费。")
+                return
             remote = previous["monid_run_id"]
             if not remote or (previous["monid_status"] not in ("submitting","submitted","unknown")
                               and previous["monid_cost_micro_usd"] is not None):
@@ -828,11 +885,9 @@ class Collection:
             if slots < 1:
                 self.skip_monid(run, aid, "本轮 Monid 预算已用尽")
                 return
-            if spend["daily_effective_micro_usd"] + 10000 > spend["daily_limit_cents"] * 10000:
-                self.skip_monid(run, aid, "今日 Monid 累计额度已达上限，已跳过付费调用")
-                return
-            if spend["monthly_effective_micro_usd"] + 10000 > spend["monthly_limit_cents"] * 10000:
-                self.skip_monid(run, aid, "本月 Monid 累计额度已达上限，已跳过付费调用")
+            blocked = _budget_block_reason(spend, 10000)
+            if blocked:
+                self.skip_monid(run, aid, blocked)
                 return
         try:
             if remote:
@@ -1234,6 +1289,7 @@ def capability():
         "daily_monid_used_cents": spend["daily_used_cents"],
         "monthly_monid_limit_cents": spend["monthly_limit_cents"],
         "monthly_monid_used_cents": spend["monthly_used_cents"],
+        **({"sponsored_quota": spend["sponsored_quota"]} if spend["sponsored_quota"] is not None else {}),
     }
 
 

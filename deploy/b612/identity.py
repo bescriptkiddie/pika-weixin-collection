@@ -41,6 +41,7 @@ REGISTER_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{2,31}$"
 RESERVED_NAMES = {"pika", "admin", "root", "system", "all", "wxcollect", "wxidentity"}
 MCP_TOKEN_PATTERN = re.compile(r"^wxc_[A-Za-z0-9_-]{43}$")
 MAX_MCP_TOKENS_PER_USER = 5
+MAX_LIMIT_CENTS = 900_719_925_474  # micro-USD values must remain JS safe integers
 
 
 class Payload(BaseModel):
@@ -76,6 +77,11 @@ class RegistrationSettings(Payload):
     registration_open: bool | None = None
     invite_code: SecretStr | None = Field(default=None, max_length=64)
     max_members: int | None = Field(default=None, ge=1, le=500)
+
+
+class AllowanceEdit(Payload):
+    limit_cents: int = Field(ge=0, le=MAX_LIMIT_CENTS)
+    previous_limit_cents: int = Field(ge=0, le=MAX_LIMIT_CENTS)
 
 
 class NewMcpToken(Payload):
@@ -131,6 +137,15 @@ def initialize():
                 last_used_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS mcp_token_user ON mcp_tokens(username);
+            CREATE TABLE IF NOT EXISTS member_allowances (
+                username TEXT PRIMARY KEY REFERENCES users(username),
+                limit_cents INTEGER NOT NULL CHECK(limit_cents >= 0)
+            );
+            CREATE TABLE IF NOT EXISTS allowance_changes (
+                id INTEGER PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username),
+                actor TEXT NOT NULL, previous_cents INTEGER NOT NULL, limit_cents INTEGER NOT NULL,
+                changed_at INTEGER NOT NULL
+            );
         """)
         with database(write=True) as wconn:
             for k, v in (
@@ -521,6 +536,51 @@ def delete_mcp_token(token_id: str, request: Request):
         if not removed:
             raise HTTPException(404, "MCP 密钥不存在。")
     return Response(status_code=204)
+
+
+def member_limit_cents(conn, username, *, active_only=False):
+    row = conn.execute("""
+        SELECT u.enabled, COALESCE(a.limit_cents, 0) AS cents
+        FROM users u LEFT JOIN member_allowances a USING(username)
+        WHERE u.role='member' AND u.username=?
+    """, (username,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "成员账号不存在。")
+    return row["cents"] if not active_only or row["enabled"] else 0
+
+
+def set_member_limit(conn, username, actor, edit):
+    """Caller holds BEGIN IMMEDIATE. This edits the ceiling only, never the usage ledger."""
+    before = member_limit_cents(conn, username)
+    if before != edit.previous_limit_cents:
+        raise HTTPException(409, "额度已变动，请刷新后再修改。")
+    if before == edit.limit_cents:
+        return
+    conn.execute("""
+        INSERT INTO member_allowances(username,limit_cents) VALUES(?,?)
+        ON CONFLICT(username) DO UPDATE SET limit_cents=excluded.limit_cents
+    """, (username, edit.limit_cents))
+    conn.execute("""
+        INSERT INTO allowance_changes(username,actor,previous_cents,limit_cents,changed_at)
+        VALUES(?,?,?,?,?)
+    """, (username, actor, before, edit.limit_cents, int(time.time())))
+
+
+@app.get("/internal/member-limit/{username}")
+def worker_limit(username: str, request: Request):
+    # Bound exclusively to loopback, outside the public /api/site/ prefix.
+    if not request.client or request.client.host != "127.0.0.1":
+        raise HTTPException(403)
+    with database() as conn:
+        return {"limit_cents": member_limit_cents(conn, username, active_only=True)}
+
+
+@app.patch("/api/site/member-quotas/{username}")
+def edit_member_quota(username: str, data: AllowanceEdit, request: Request):
+    with database(write=True) as conn:
+        actor = current_user(conn, request, admin=True)
+        set_member_limit(conn, username, actor["username"], data)
+    return {"ok": True}
 
 
 @app.get("/api/site/users")

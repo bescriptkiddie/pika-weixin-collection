@@ -24,3 +24,17 @@ data/markdown_current/*.zip
 .agents/
 .claude/
 skills-lock.json
+
+# Private collection settings, credentials and weekly working files
+weekly-target.json
+weekly-host
+mcp.json
+*.key
+*.pem
+*.p12
+*.pfx
+*.keychain-db
+/deploy/b612/weekly/*.json
+/deploy/b612/weekly/*.jsonl
+/data/*.key
+/data/*.db*

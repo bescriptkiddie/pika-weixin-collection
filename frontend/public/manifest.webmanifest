@@ -1,22 +1,27 @@
 {
-  "name": "微信公众号聚合",
-  "short_name": "公众号聚合",
-  "description": "聚合多个公众号文章，在本地统一筛选、阅读与管理。",
+  "name": "内容采集 MCP · 肥邱的 B612",
+  "short_name": "内容采集",
+  "description": "接入 AI 客户端，查找已存素材、采集文章和视频口播。",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#7c3aed",
+  "background_color": "#090a0d",
+  "theme_color": "#090a0d",
   "lang": "zh-CN",
   "icons": [
     {
-      "src": "/pwa-192.png",
+      "src": "/pwa-192.png?v=b612",
       "sizes": "192x192",
       "type": "image/png"
     },
     {
-      "src": "/pwa-512.png",
+      "src": "/pwa-512.png?v=b612",
       "sizes": "512x512",
       "type": "image/png"
+    },
+    {
+      "src": "/b612-planet.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
     }
   ]
 }

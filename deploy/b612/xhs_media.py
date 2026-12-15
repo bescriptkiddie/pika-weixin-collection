@@ -35,6 +35,9 @@ import requests
 
 from monid_reader import (
     PROCESSING,
+    budget_exhausted_reason,
+    final_receipt,
+    sponsored_member,
     RUN_ID,
     _key as monid_api_key,
     _poll_status,
@@ -214,7 +217,7 @@ def _inspect_xhs_offer(
     now = time.monotonic()
     with _offer_lock:
         cached = _offer_cache.get(pair)
-        if cached is not None and now - float(cached["cached_at"]) < 600.0:
+        if not sponsored_member() and cached is not None and now - float(cached["cached_at"]) < 600.0:
             return cached
 
     code, offer = monid_http_request(
@@ -324,7 +327,7 @@ def run_monid_xhs(
         return {"ok": False, "reason": "上游单价查询超时或网络异常，未发起扣费请求"}
 
     if not offer:
-        return {"ok": False, "reason": "上游接口计费模式或单价核验未通过（仅允许 PER_CALL 且单次 <= $0.01），已停止调用"}
+        return {"ok": False, "reason": "上游接口计费模式或单价核验未通过（仅允许核价通过的固定单次收费），已停止调用"}
 
     unit_micro = int(offer["unit_micro_usd"])
     call_id = service.reserve_api_call(
@@ -334,7 +337,7 @@ def run_monid_xhs(
         micro_usd=unit_micro,
     )
     if not call_id:
-        return {"ok": False, "budget_exhausted": True, "reason": "本轮或今日/本月采集额度已达上限，已跳过付费请求"}
+        return {"ok": False, "budget_exhausted": True, "reason": budget_exhausted_reason()}
 
     adapted = _adapt_params_to_schema(params, offer["properties"])
     input_mode = str(offer["input_mode"])
@@ -362,6 +365,9 @@ def run_monid_xhs(
         service.update_api_call(call_id, status="unknown", remote_run_id=remote_id)
         return {"ok": False, "reason": "上游请求超时或中断，请稍后重试"}
 
+    if sponsored_member() and not final_receipt(data, remote_id):
+        service.update_api_call(call_id, status="unknown", remote_run_id=remote_id)
+        return {"ok": False, "reason": "未收到匹配的最终回执，费用待核对。"}
     state = str(data.get("status") or "")
     cost = _ceil_micro_usd(data.get("cost"))
     max_micro = _endpoint_max_micro_usd(provider, endpoint)
@@ -375,13 +381,15 @@ def run_monid_xhs(
         service.update_api_call(
             call_id,
             status="failed",
-            cost_micro_usd=cost if cost is not None else (0 if state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"} else None),
+            cost_micro_usd=cost if sponsored_member() or cost is not None else (
+                0 if state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"} else None
+            ),
             remote_run_id=remote_id,
         )
         return {"ok": False, "reason": f"上游未返回有效数据（状态 {state or code}）"}
 
     actual_cost = cost if cost is not None else unit_micro
-    service.update_api_call(call_id, status="completed", cost_micro_usd=actual_cost, remote_run_id=remote_id)
+    service.update_api_call(call_id, status="completed", cost_micro_usd=cost if sponsored_member() else actual_cost, remote_run_id=remote_id)
     output = data.get("output") if isinstance(data.get("output"), (dict, list)) else {}
     return {
         "ok": True,
@@ -2238,6 +2246,7 @@ def xhs_status():
     managed_by_deploy = system_monid_managed()
     return {
         "configured": monid_configured(),
+        "sponsored_quota": spend.get("sponsored_quota"),
         "can_configure_member_key": not managed_by_deploy,
         "has_member_key": member_monid_key_path().is_file(),
         "total_notes": archive["total"],

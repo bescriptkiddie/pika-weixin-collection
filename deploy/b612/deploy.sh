@@ -52,6 +52,7 @@ scp -q "${SSH_OPTS[@]}" \
     "$ROOT_DIR/deploy/b612/bili_media.py" \
     "$ROOT_DIR/deploy/b612/mcp_server.py" \
     "$ROOT_DIR/deploy/b612/monid_reader.py" \
+    "$ROOT_DIR/deploy/b612/social_topics.py" \
     "$ROOT_DIR/deploy/b612/public_collection.py" \
     "$ROOT_DIR/deploy/b612/public_discovery.py" \
     "$ROOT_DIR/deploy/b612/public_reader.py" \
@@ -100,6 +101,9 @@ echo "[4/5] Activating release and reloading services..."
 ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "STAGE='$STAGE_REMOTE' STAMP='$STAMP' REVISION='$REVISION' bash -s" <<'REMOTE_EOF'
 set -euo pipefail
 
+# Members and the site owner use the existing service credential, never a bundled key.
+test -s /etc/wxcollect/monid/api-key || { echo "Missing site Monid credential. No release activated." >&2; exit 1; }
+
 # 1. Install backend & site python files (preserve /opt/wxcollect/backend/data symlink)
 install -d -m 0700 -o root -g root /var/backups/wxcollect
 install -d -m 0755 /opt/wxcollect/backend /opt/wxcollect/site
@@ -113,7 +117,7 @@ fi
 mv /opt/wxcollect/backend/src.new /opt/wxcollect/backend/src
 rm -rf /opt/wxcollect/backend/src.old
 
-for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py bili_media.py mcp_server.py monid_reader.py public_collection.py public_discovery.py public_reader.py server.py wechat_media.py xhs_media.py youmind_client.py; do
+for f in api.py main.py LICENSE pyproject.toml uv.lock audit.py bili_media.py mcp_server.py monid_reader.py social_topics.py public_collection.py public_discovery.py public_reader.py server.py wechat_media.py xhs_media.py youmind_client.py; do
     install -m 0644 "$STAGE/backend/$f" "/opt/wxcollect/backend/$f"
 done
 ln -sfn /var/lib/wxcollect/data /opt/wxcollect/backend/data
@@ -129,6 +133,9 @@ REL_DIR="/var/www/wxcollect/releases/$STAMP"
 install -d -m 0755 "$REL_DIR"
 cp -a "$STAGE/www/." "$REL_DIR/"
 chmod -R a+rX "$REL_DIR"
+# Keep approved weekly snapshots independent of frontend rollbacks.
+install -d -m 0755 /var/www/wxcollect/weekly-data
+ln -s /var/www/wxcollect/weekly-data "$REL_DIR/weekly-data"
 ln -sfn "$REL_DIR" /var/www/wxcollect/current.new
 mv -Tf /var/www/wxcollect/current.new /var/www/wxcollect/current
 ls -1dt /var/www/wxcollect/releases/* 2>/dev/null | tail -n +5 | xargs -r rm -rf

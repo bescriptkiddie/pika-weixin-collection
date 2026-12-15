@@ -24,7 +24,7 @@ const isPortalLayout = computed(() => isHosted && (route.path === '/mcp' || rout
 
 async function ensureWorkspaceData() {
   if (workspaceDataLoaded.value) return
-  if (isHosted && (!viewer.value || route.path === '/login' || isPortalLayout.value)) return
+  if (isHosted && (!viewer.value || route.path === '/login' || route.name === 'xhs-weekly' || isPortalLayout.value)) return
   workspaceDataLoaded.value = true
   await Promise.all([
     articlesStore.loadData(),
@@ -44,14 +44,14 @@ onMounted(() => {
 </script>
 
 <template>
-  <router-view v-if="isHosted && route.path === '/login'" />
+  <router-view v-if="isHosted && (route.path === '/login' || route.name === 'xhs-weekly')" />
   <div v-else-if="isPortalLayout" class="mcp-portal-shell">
     <McpPortalHeader />
     <main class="flex-1 min-w-0">
       <router-view />
     </main>
   </div>
-  <div v-else class="flex h-screen overflow-hidden bg-[var(--color-background)] text-[var(--color-foreground)]">
+  <div v-else :class="{ 'b612-workspace': isHosted }" class="flex h-screen overflow-hidden bg-[var(--color-background)] text-[var(--color-foreground)]">
     <div
       v-if="mobileSidebarOpen"
       class="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm md:hidden"

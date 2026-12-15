@@ -21,9 +21,11 @@ function cycleTheme() {
 
 <template>
   <button
+    type="button"
     @click="cycleTheme"
     class="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--color-muted-foreground)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-foreground)]"
-    :title="`当前: ${themeOptions[currentIndex]?.label}，点击切换`"
+    :aria-label="`切换主题，当前为${themeOptions[currentIndex]?.label}`"
+    :title="`当前为 ${themeOptions[currentIndex]?.label}，点击切换`"
   >
       <component :is="themeOptions[currentIndex]?.icon" class="h-4 w-4" />
   </button>

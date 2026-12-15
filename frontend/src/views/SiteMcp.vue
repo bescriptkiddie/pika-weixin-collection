@@ -1,24 +1,36 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
-  ArrowRight,
+  ArrowDownRight,
+  ArrowUpRight,
+  Eye,
+  EyeOff,
+  Boxes,
+  Plus,
+  Search,
   BookOpen,
   Check,
   ChevronDown,
   Copy,
   Flame,
+  Globe2,
   KeyRound,
   Link2,
   MessageSquareText,
   PlaySquare,
   Radio,
+  RefreshCw,
   ShieldCheck,
   Terminal,
   Trash2,
   Tv,
   Video,
 } from 'lucide-vue-next'
-import { siteRequest, viewer } from '@/site/session'
+import McpOrbit from '@/components/layout/McpOrbit.vue'
+import { useRoute } from 'vue-router'
+import PromptGallery from '@/components/layout/PromptGallery.vue'
+import { isMember, siteRequest } from '@/site/session'
+import { quotaAmount, validQuota, type SponsoredQuota } from '@/site/publicCollection'
 
 interface McpTokenItem {
   id: string
@@ -41,47 +53,87 @@ interface CreatedMcpToken extends McpTokenItem {
 }
 
 type ClientTabId = 'workbuddy' | 'cursor' | 'claude-code' | 'generic'
-type PromptCategory = 'all' | 'xhs' | 'wechat' | 'external'
 
 const endpoint = ref('https://wxcollect.ocworld.online/mcp')
 const maxTokens = ref(5)
 const tokens = ref<McpTokenItem[]>([])
 const keyName = ref('WorkBuddy')
-const newlyCreatedToken = ref('')
+const issued = ref<CreatedMcpToken | null>(null)
+const enteringKey = ref(false)
+const enteredKey = ref('')
+const reveal = ref(false)
+const confirming = ref('')
+const search = ref('')
+const examples = ref<HTMLElement>()
+const tools = ref<HTMLElement>()
+const testPrompt = '请调用 wxcollect 的 list_accounts，告诉我当前账号有哪些已存内容和可用采集额度。只查库，不发起付费采集。'
 const busy = ref(false)
 const feedback = ref('')
 const problem = ref('')
 const copiedTarget = ref('')
+const copyFailed = ref(false)
 const activeClient = ref<ClientTabId>('workbuddy')
-const activePromptCat = ref<PromptCategory>('all')
+const route = useRoute()
 const showAllTools = ref(false)
+const quota = ref<SponsoredQuota | null>(null)
+const quotaLoading = ref(false)
+const quotaNotice = ref('')
+
+async function refreshQuota() {
+  if (!isMember.value || quotaLoading.value) return
+  quotaLoading.value = true
+  quotaNotice.value = ''
+  try {
+    const response = await fetch('/api/channels/status', { cache: 'no-store' })
+    if (!response.ok) throw new Error()
+    const status: { configured: boolean; sponsored_quota: SponsoredQuota | null } = await response.json()
+    quota.value = validQuota(status.sponsored_quota) ? status.sponsored_quota : null
+    if (quota.value?.limit_micro_usd === 0) {
+      quotaNotice.value = '尚未分配采集额度，请联系站主。免费查库仍可用。'
+    } else if (!quota.value || !status.configured) {
+      quotaNotice.value = '站主提供的付费采集暂不可用，请联系站主。仍可免费查询已存内容。'
+    } else if (quota.value.usage_synced === false) {
+      quotaNotice.value = '用量待同步，请稍后刷新。'
+    } else if (!quota.value.remaining_micro_usd) {
+      quotaNotice.value = quota.value.pending_micro_usd
+        ? '余额不足，请等当前任务结算后刷新。仍可免费查询已存内容。'
+        : '额度已用完。仍可免费查询已存内容。'
+    } else if (quota.value.remaining_micro_usd < 20_000) {
+      quotaNotice.value = '余额较低，部分付费采集可能无法发起。仍可免费查询已存内容。'
+    }
+  } catch {
+    quota.value = null
+    quotaNotice.value = '暂时无法读取额度，请稍后刷新。'
+  } finally {
+    quotaLoading.value = false
+  }
+}
 
 const keyPresets = ['WorkBuddy', 'Cursor', 'Claude Code', '办公电脑']
 
 const platforms = [
-  { label: '小红书 · 蒲公英爆文', icon: Flame, tone: 'rose' },
+  { label: '小红书', icon: Flame, tone: 'rose' },
   { label: '微信公众号', icon: BookOpen, tone: 'emerald' },
   { label: '微信视频号', icon: Video, tone: 'sky' },
-  { label: 'B 站口播逐字稿', icon: Tv, tone: 'pink' },
+  { label: 'YouTube · TikTok · Reddit', icon: Globe2, tone: 'sky' },
+  { label: 'B 站', icon: Tv, tone: 'pink' },
   { label: '播客 · GitHub · RSS', icon: Radio, tone: 'amber' },
 ]
 
 const clientTabs: Array<{
   id: ClientTabId
   label: string
-  badge?: string
   fileLabel: string
   steps: string[]
 }> = [
   {
     id: 'workbuddy',
     label: 'WorkBuddy',
-    badge: '推荐',
     fileLabel: '~/.workbuddy/mcp.json',
     steps: [
       '打开 WorkBuddy → 设置 → MCP 服务器',
       '编辑 mcp.json 或点击新增自定义配置',
-      '粘贴下方 JSON 保存并刷新连接即可',
+      '粘贴配置，保存并刷新连接',
     ],
   },
   {
@@ -100,74 +152,32 @@ const clientTabs: Array<{
     fileLabel: 'Terminal CLI',
     steps: [
       '打开本地终端（macOS / Windows）',
-      '复制下方一行命令直接回车执行',
+      '粘贴命令并回车执行',
       '运行 claude mcp list 确认 wxcollect 已连接',
     ],
   },
   {
     id: 'generic',
-    label: 'Codex / 通用 MCP',
-    fileLabel: 'mcp-servers.json',
+    label: '通用 HTTP',
+    fileLabel: 'Streamable HTTP',
     steps: [
       '选择传输类型为 Streamable HTTP',
       '填入服务地址与 Bearer 鉴权请求头',
-      '保存后直接用自然语言调用 20 项采集工具',
+      '保存后刷新连接',
     ],
   },
 ]
 
-const promptCards: Array<{
-  id: string
-  category: Exclude<PromptCategory, 'all'>
-  platform: string
-  title: string
-  prompt: string
-}> = [
-  {
-    id: 'xhs-viral',
-    category: 'xhs',
-    platform: '小红书爆文',
-    title: '抓近 7 天低粉爆款选题',
-    prompt: '用 wxcollect 的 discover_xhs_hot_notes 帮我扫一下「销售,获客,私域,个人IP」近 7 天的热门爆文，按真实阅读量和赞粉比挑出最值得拆解的 10 篇，再把前 3 篇完整正文拉出来。',
-  },
-  {
-    id: 'xhs-link',
-    category: 'xhs',
-    platform: '小红书详情',
-    title: '拆解手机分享口令全文与热评',
-    prompt: '帮我提取这条小红书分享口令 http://xhslink.com/... 的完整正文、配图列表和热门评论，总结它的标题钩子和结构。',
-  },
-  {
-    id: 'wechat-cross',
-    category: 'wechat',
-    platform: '公众号 & 视频号',
-    title: '免扫码采集指定博主最新内容',
-    prompt: '帮我采集「Alina霖子」最近的公众号文章和视频号作品，对比整理她最近 1 个月的核心观点和高互动选题。',
-  },
-  {
-    id: 'wechat-url',
-    category: 'wechat',
-    platform: '公众号直读',
-    title: '提取单篇微信文章全文入库',
-    prompt: '帮我抓取这篇公众号文章 https://mp.weixin.qq.com/s/... 的完整核验正文，存进我的素材库并提炼 5 条可执行要点。',
-  },
-  {
-    id: 'bili-transcript',
-    category: 'external',
-    platform: 'B 站口播稿',
-    title: '把 UP 主主页视频变成可检索口播库',
-    prompt: '帮我把 B 站 UP 主主页 https://space.bilibili.com/520819684/video 加入信源并同步，然后调出最新一期视频的完整口播逐字稿做逻辑拆解。',
-  },
-  {
-    id: 'local-search',
-    category: 'external',
-    platform: '跨平台查库 · 免费',
-    title: '0 费用检索我已存的所有素材',
-    prompt: '在我已存的公众号、视频号、小红书和 B 站口播库里，免费搜索和「AI 工作流」相关的全部原文素材，按发布时间帮我整理一份选题清单。',
-  },
-]
-
 const capabilityGroups = [
+  {
+    group: '海外选题',
+    icon: Globe2,
+    tools: [
+      { name: 'search_social_topics', desc: '拆赛道，搜 YouTube、TikTok 和 Reddit 近 7 或 30 天的内容，每个平台最多 10 条，历史和日期不明的单列', badge: '免费' },
+      { name: 'get_youtube_benchmark', desc: '拆对标，用 YouTube 频道的 @用户名或 UC 开头的频道 ID 查看最多 10 条作品', badge: '免费' },
+      { name: 'read_social_comments', desc: '读评论，指定 YouTube、TikTok 或 Reddit 并提供完整公开原链接，最多 20 条', badge: '免费' },
+    ],
+  },
   {
     group: '小红书',
     icon: Flame,
@@ -222,15 +232,41 @@ const activeClientMeta = computed(
   () => clientTabs.find(t => t.id === activeClient.value) ?? clientTabs[0]!,
 )
 
-const filteredPrompts = computed(() =>
-  activePromptCat.value === 'all'
-    ? promptCards
-    : promptCards.filter(c => c.category === activePromptCat.value),
-)
+const visibleGroups = computed(() => {
+  const term = search.value.trim().toLowerCase()
+  return capabilityGroups.map(group => ({
+    ...group,
+    tools: group.tools.filter(t => [group.group, t.name, t.desc, t.badge].join(' ').toLowerCase().includes(term)),
+  })).filter(group => group.tools.length)
+})
 
-const activeTokenDisplay = computed(() =>
-  newlyCreatedToken.value || '<粘贴你在上方第 1 步生成的 wxc_ 密钥>',
-)
+function jumpTo(target?: HTMLElement) {
+  target?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+}
+
+function openTools() {
+  showAllTools.value = true
+  jumpTo(tools.value)
+}
+
+// Only compare with the masked identifier supplied by this account. No pasted secret leaves the page.
+const matchingToken = computed(() => {
+  const raw = enteredKey.value.trim()
+  if (!/^wxc_[A-Za-z0-9_-]{43}$/.test(raw)) return
+  return tokens.value.find(t => t.prefix === raw.slice(0, 10) + '…' + raw.slice(-4))
+})
+const activeKey = computed(() => enteringKey.value
+  ? (matchingToken.value ? enteredKey.value.trim() : '')
+  : issued.value?.token || '')
+
+function changeSource() {
+  enteringKey.value = !enteringKey.value
+  enteredKey.value = ''
+  reveal.value = false
+  copiedTarget.value = ''
+}
+
+const activeTokenDisplay = computed(() => activeKey.value || '<请先生成或填入密钥>')
 
 const workbuddyJson = computed(() =>
   JSON.stringify(
@@ -269,13 +305,21 @@ const cursorJson = computed(() =>
 
 const claudeCodeCmd = computed(
   () =>
-    `claude mcp add --transport http wxcollect ${endpoint.value} \\\n  --header "Authorization: Bearer ${activeTokenDisplay.value}"`,
+    `claude mcp add --transport http wxcollect ${endpoint.value} --header "Authorization: Bearer ${activeTokenDisplay.value}"`,
 )
 
 const activeSnippet = computed(() => {
+  if (activeClient.value === 'generic') {
+    return ['URL: ' + endpoint.value, 'Authorization: Bearer ' + activeTokenDisplay.value].join('\n')
+  }
   if (activeClient.value === 'cursor') return cursorJson.value
   if (activeClient.value === 'claude-code') return claudeCodeCmd.value
   return workbuddyJson.value
+})
+
+const preview = computed(() => {
+  if (!activeKey.value || reveal.value) return activeSnippet.value
+  return activeSnippet.value.replace(activeKey.value, 'wxc_••••••••' + activeKey.value.slice(-4))
 })
 
 function formatEpoch(sec: number | null) {
@@ -292,13 +336,15 @@ function formatEpoch(sec: number | null) {
 
 async function copyText(text: string, label: string) {
   try {
+    copyFailed.value = false
     await navigator.clipboard.writeText(text)
     copiedTarget.value = label
     setTimeout(() => {
       if (copiedTarget.value === label) copiedTarget.value = ''
     }, 2200)
   } catch {
-    problem.value = '浏览器未能自动写入剪贴板，请手动选中复制。'
+    copyFailed.value = true
+    setTimeout(() => { copyFailed.value = false }, 4500)
   }
 }
 
@@ -307,6 +353,7 @@ async function loadTokens() {
   endpoint.value = res.endpoint || endpoint.value
   maxTokens.value = res.max_tokens || 5
   tokens.value = res.tokens || []
+  if (issued.value && !tokens.value.some(item => item.id === issued.value?.id)) issued.value = null
 }
 
 async function run(action: () => Promise<void>) {
@@ -327,1352 +374,549 @@ function createToken() {
   return run(async () => {
     const clean = keyName.value.trim() || 'WorkBuddy'
     const created = await siteRequest<CreatedMcpToken>('mcp-tokens', 'POST', { name: clean })
-    newlyCreatedToken.value = created.token
+    issued.value = created
+    enteredKey.value = ''
+    enteringKey.value = false
+    reveal.value = false
+    confirming.value = ''
+    copiedTarget.value = ''
     endpoint.value = created.endpoint || endpoint.value
+    const { id, name, prefix, created_at, last_used_at } = created
+    tokens.value.unshift({ id, name, prefix, created_at, last_used_at })
+    feedback.value = '已填入第 2 步。离开页面或生成下一把密钥前，请先保存配置。'
     await loadTokens()
-    feedback.value = `已生成密钥「${created.name}」，并已自动填入下方第 2 步配置中，直接点击复制即可。`
   })
 }
 
 function revokeToken(item: McpTokenItem) {
   return run(async () => {
-    await siteRequest(`mcp-tokens/${encodeURIComponent(item.id)}`, 'DELETE')
-    if (tokens.value.length <= 1) newlyCreatedToken.value = ''
+    await siteRequest('mcp-tokens/' + encodeURIComponent(item.id), 'DELETE')
+    if (item.id === issued.value?.id) issued.value = null
+    if (item.id === matchingToken.value?.id) enteredKey.value = ''
+    tokens.value = tokens.value.filter(t => t.id !== item.id)
+    confirming.value = ''
+    copiedTarget.value = ''
+    reveal.value = false
+    feedback.value = '已撤销「' + item.name + '」。'
     await loadTokens()
-    feedback.value = `已撤销密钥「${item.name}」（${item.prefix}）。`
   })
 }
 
 onMounted(() => {
+  if (route.hash === '#examples') jumpTo(examples.value)
   void run(loadTokens)
+  void refreshQuota()
 })
 </script>
 
 <template>
-  <div class="mcp-canvas">
-    <div class="mcp-ambient" aria-hidden="true" />
-
-    <div class="mcp-container">
-      <!-- Hero -->
-      <section class="mcp-hero">
-        <div class="mcp-eyebrow">
-          <ShieldCheck class="h-3.5 w-3.5" />
-          <span>Streamable HTTP · 免平台 Cookie · 工作区严格隔离</span>
+  <div class="mcp-home">
+    <p v-if="copyFailed" role="alert" class="copy-error">未能复制，请允许浏览器写入剪贴板，或展开完整内容后手动复制。</p>
+    <header class="mcp-hero">
+      <McpOrbit class="hero-orbit" aria-hidden="true" />
+      <div class="hero-text">
+        <p class="eyebrow">B612 · MCP 接入指南</p>
+        <h1>接入你的 <span>AI 客户端</span></h1>
+        <p class="hero-lead">让 AI 帮你搜热点、读文章、提取口播，随时查找已存素材。</p>
+        <ul class="platforms">
+          <li v-for="p in platforms" :key="p.label" :class="p.tone">
+            <component :is="p.icon" :size="15" />{{ p.label }}
+          </li>
+        </ul>
+        <div class="hero-links">
+          <button @click="jumpTo(examples)"><MessageSquareText />采集示例<ArrowDownRight /></button>
+          <button @click="openTools"><Boxes />{{ totalToolCount }} 项工具<ArrowDownRight /></button>
+          <router-link to="/weekly#global">跨平台试拍示例<ArrowUpRight /></router-link>
         </div>
-
-        <h1 class="mcp-title">
-          把全网内容库，直接接进你的 AI 客户端
-        </h1>
-
-        <p class="mcp-subtitle">
-          1 分钟完成配置，让 <strong>WorkBuddy</strong>、<strong>Cursor</strong> 或 <strong>Claude</strong> 直接帮你在小红书、公众号、视频号、B 站和播客里搜近期热点、拆爆款正文、提口播逐字稿。
-        </p>
-
-        <div class="mcp-platform-strip">
-          <span
-            v-for="p in platforms"
-            :key="p.label"
-            class="mcp-platform-chip"
-            :data-tone="p.tone"
-          >
-            <component :is="p.icon" class="h-3.5 w-3.5" />
-            <span>{{ p.label }}</span>
-          </span>
-        </div>
-      </section>
-
-      <!-- Global Feedback -->
-      <div v-if="problem" role="alert" class="mcp-banner mcp-banner--error">
-        {{ problem }}
       </div>
-      <div v-if="feedback" role="status" class="mcp-banner mcp-banner--ok">
-        <Check class="h-4 w-4 shrink-0" />
-        <span>{{ feedback }}</span>
-      </div>
+    </header>
 
-      <!-- Main Onboarding Steps -->
-      <div class="mcp-steps">
-        <!-- STEP 01: API Key -->
-        <section class="mcp-card">
-          <div class="mcp-card-head">
-            <div class="mcp-step-heading">
-              <span class="mcp-step-num">01</span>
-              <div>
-                <h2>生成你的专属 MCP 密钥</h2>
-                <p class="mcp-card-desc">
-                  绑定当前账号 <strong>{{ viewer?.username }}</strong>，数据完全独立不串库。
-                </p>
-              </div>
-            </div>
-            <span class="mcp-quota-pill">已创建 {{ tokens.length }} / {{ maxTokens }}</span>
+    <div class="guide">
+      <div class="setup">
+        <section class="mcp-card keys">
+          <div class="section-head">
+            <span class="step">01</span>
+            <h2>生成密钥</h2>
+            <span class="count">{{ tokens.length }} / {{ maxTokens }} 把</span>
           </div>
+          <section v-if="isMember" class="mcp-balance" aria-label="采集额度">
+            <div class="balance-head" aria-live="polite" :aria-busy="quotaLoading">
+              <span>{{ quotaLoading ? '读取中…' : '可用额度' }}</span>
+              <strong v-if="quota && quota.usage_synced !== false">{{ quotaAmount(quota.remaining_micro_usd) }}</strong>
+              <button :disabled="quotaLoading" aria-label="刷新额度" title="刷新额度" @click="refreshQuota">
+                <RefreshCw :size="14" :class="{ 'animate-spin': quotaLoading }" />
+              </button>
+            </div>
+            <div v-if="quota && quota.usage_synced !== false" class="numbers">
+              <span>累计 {{ quotaAmount(quota.limit_micro_usd) }}</span>
+              <span>已用 {{ quotaAmount(quota.used_micro_usd) }}</span>
+              <span>待结算 {{ quotaAmount(quota.pending_micro_usd) }}</span>
+            </div>
+            <p v-if="quotaNotice" role="status">{{ quotaNotice }}</p>
+            <p v-else-if="quota">同一账号的密钥共用额度，不自动重置。</p>
+          </section>
 
           <form class="mcp-key-form" @submit.prevent="createToken">
-            <div class="mcp-input-group">
-              <input
-                v-model="keyName"
-                class="mcp-input"
-                required
-                maxlength="40"
-                placeholder="给密钥起个备注名，例如 WorkBuddy"
-                autocomplete="off"
-              >
-              <button
-                type="submit"
-                class="mcp-btn-primary"
-                :disabled="busy || tokens.length >= maxTokens"
-              >
-                <KeyRound class="h-4 w-4" />
-                <span>{{ busy ? '生成中…' : '生成专属密钥' }}</span>
+            <label for="key-name">密钥备注</label>
+            <div class="form-line">
+              <input id="key-name" v-model="keyName" class="mcp-input" maxlength="40" placeholder="设备或客户端名称" autocomplete="off">
+              <button class="primary" type="submit" :disabled="busy || tokens.length >= maxTokens">
+                <Plus :size="16" />生成密钥
               </button>
             </div>
-
-            <div class="mcp-preset-row">
-              <span class="mcp-preset-label">快速备注：</span>
-              <button
-                v-for="preset in keyPresets"
-                :key="preset"
-                type="button"
-                class="mcp-preset-chip"
-                :class="{ 'mcp-preset-chip--active': keyName === preset }"
-                @click="keyName = preset"
-              >
-                {{ preset }}
-              </button>
+            <div class="presets">
+              <button v-for="preset in keyPresets" :key="preset" type="button" :aria-pressed="keyName === preset"
+                @click="keyName = preset">{{ preset }}</button>
             </div>
           </form>
-
-          <!-- One-time Secret Reveal -->
-          <div v-if="newlyCreatedToken" class="mcp-secret-reveal" role="region" aria-label="新生成的专属密钥">
-            <div class="mcp-secret-top">
-              <div class="mcp-secret-title">
-                <span class="mcp-secret-dot" aria-hidden="true" />
-                <strong>专属密钥已生成，离开本页后不再展示完整明文</strong>
-              </div>
-              <span class="mcp-secret-synced">已自动填入第 2 步配置</span>
-            </div>
-
-            <div class="mcp-secret-code">{{ newlyCreatedToken }}</div>
-
-            <div class="mcp-secret-actions">
-              <button
-                type="button"
-                class="mcp-btn-secondary"
-                @click="copyText(newlyCreatedToken, 'raw-token')"
-              >
-                <Check v-if="copiedTarget === 'raw-token'" class="h-3.5 w-3.5 text-emerald-500" />
-                <Copy v-else class="h-3.5 w-3.5" />
-                <span>{{ copiedTarget === 'raw-token' ? '已复制密钥' : '仅复制密钥' }}</span>
-              </button>
-              <button
-                type="button"
-                class="mcp-btn-primary"
-                @click="copyText(activeSnippet, 'fresh-snippet')"
-              >
-                <Check v-if="copiedTarget === 'fresh-snippet'" class="h-3.5 w-3.5" />
-                <Copy v-else class="h-3.5 w-3.5" />
-                <span>{{ copiedTarget === 'fresh-snippet' ? '已复制完整配置' : `一键复制含此密钥的 ${activeClientMeta.label} 配置` }}</span>
-              </button>
-            </div>
+          <p v-if="tokens.length >= maxTokens" class="hint">密钥已达上限。可以使用已有密钥，或撤销不用的密钥。</p>
+          <p v-if="problem" role="alert" class="error">{{ problem }}</p>
+          <p v-if="feedback" role="status" class="success">{{ feedback }}</p>
+          <div v-if="issued && !enteringKey" class="issued">
+            <KeyRound :size="15" />
+            <code>{{ issued.prefix }}</code>
+            <button @click="copyText(issued.token,'raw')">
+              <component :is="copiedTarget === 'raw' ? Check : Copy" :size="14" />
+              {{ copiedTarget === 'raw' ? '已复制' : '仅复制密钥' }}
+            </button>
           </div>
 
-          <!-- Existing Tokens -->
-          <div v-if="tokens.length" class="mcp-token-list-wrap">
-            <div class="mcp-sub-label">当前生效的密钥</div>
-            <ul class="mcp-token-list">
+          <div class="tokens">
+            <h3><KeyRound :size="15" />我的密钥</h3>
+            <ul v-if="tokens.length">
               <li v-for="item in tokens" :key="item.id" class="mcp-token-row">
-                <div class="mcp-token-info">
-                  <div class="mcp-token-name-row">
-                    <span class="mcp-token-name">{{ item.name }}</span>
-                    <code class="mcp-token-prefix">{{ item.prefix }}</code>
-                  </div>
-                  <div class="mcp-token-meta">
-                    创建 {{ formatEpoch(item.created_at) }} · 最近调用 {{ formatEpoch(item.last_used_at) }}
-                  </div>
+                <div>
+                  <b>{{ item.name }}</b>
+                  <code>{{ item.prefix }}</code>
+                  <p>{{ item.last_used_at ? '上次使用 ' + formatEpoch(item.last_used_at) : '尚未使用 · 创建于 ' + formatEpoch(item.created_at) }}</p>
                 </div>
-                <button
-                  type="button"
-                  class="mcp-btn-danger-ghost"
-                  :disabled="busy"
-                  @click="revokeToken(item)"
-                >
-                  <Trash2 class="h-3.5 w-3.5" />
-                  <span>撤销</span>
-                </button>
+                <div v-if="confirming === item.id" class="confirm">
+                  <span>使用此密钥的客户端将断开。</span>
+                  <button type="button" @click="confirming = ''">取消</button>
+                  <button class="danger" :disabled="busy" @click="revokeToken(item)">确认撤销</button>
+                </div>
+                <button v-else class="remove" :disabled="busy" @click="confirming = item.id"><Trash2 :size="13" />撤销</button>
               </li>
             </ul>
+            <p v-else class="empty"><ShieldCheck :size="17" />{{ busy ? '读取中…' : '暂无密钥。生成后请妥善保存，完整密钥仅本次可见。' }}</p>
           </div>
         </section>
 
-        <!-- STEP 02: Client Setup -->
-        <section class="mcp-card">
-          <div class="mcp-card-head">
-            <div class="mcp-step-heading">
-              <span class="mcp-step-num">02</span>
-              <div>
-                <h2>选择你的客户端，粘贴即连</h2>
-                <p class="mcp-card-desc">
-                  切换下方客户端查看对应配置方式，点右上角按钮一键复制。
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <!-- Client Tabs -->
-          <div class="mcp-tab-bar" role="tablist" aria-label="选择 AI 客户端">
-            <button
-              v-for="tab in clientTabs"
-              :key="tab.id"
-              type="button"
-              role="tab"
-              :aria-selected="activeClient === tab.id"
-              class="mcp-tab-btn"
-              :class="{ 'mcp-tab-btn--active': activeClient === tab.id }"
-              @click="activeClient = tab.id"
-            >
-              <span>{{ tab.label }}</span>
-              <span v-if="tab.badge" class="mcp-tab-badge">{{ tab.badge }}</span>
+        <section class="mcp-card client">
+          <div class="section-head">
+            <span class="step">02</span>
+            <h2>配置客户端</h2>
+            <button v-if="tokens.length" class="paste" @click="changeSource">
+              {{ enteringKey ? (issued ? '改用新密钥' : '取消填写') : '使用已有密钥' }}
             </button>
           </div>
-
-          <!-- 3-step micro flow -->
-          <ol class="mcp-mini-steps">
-            <li v-for="(st, i) in activeClientMeta.steps" :key="st" class="mcp-mini-step">
-              <span class="mcp-mini-idx">{{ i + 1 }}</span>
-              <span>{{ st }}</span>
-            </li>
+          <div v-if="enteringKey" class="old-token">
+            <input v-model="enteredKey" type="password" autocomplete="off" placeholder="粘贴本账号的 wxc_ 密钥" aria-label="已有密钥">
+            <p v-if="enteredKey && !matchingToken" class="error">请检查密钥格式和所属账号，确认没有多余的反斜杠。</p>
+            <p v-else>{{ matchingToken ? '首尾匹配「' + matchingToken.name + '」，请在客户端验证。' : '只在当前页面拼接配置，不会保存。' }}</p>
+          </div>
+          <div class="client-tabs" role="group" aria-label="选择客户端">
+            <button v-for="tab in clientTabs" :key="tab.id" class="mcp-tab-btn" :aria-pressed="activeClient === tab.id"
+              @click="activeClient = tab.id">{{ tab.label }}</button>
+          </div>
+          <ol class="steps">
+            <li v-for="(st, i) in activeClientMeta.steps" :key="st"><span>{{ i+1 }}</span>{{ st }}</li>
           </ol>
 
-          <!-- Code Window -->
-          <div class="mcp-code-window">
-            <div class="mcp-code-bar">
-              <div class="mcp-code-bar-left">
-                <span class="mcp-window-dots" aria-hidden="true">
-                  <i /><i /><i />
-                </span>
-                <Terminal class="h-3.5 w-3.5 text-zinc-400" />
-                <span class="mcp-code-filename">{{ activeClientMeta.fileLabel }}</span>
-                <span v-if="newlyCreatedToken" class="mcp-code-injected">已填入新密钥</span>
-              </div>
-              <button
-                type="button"
-                class="mcp-code-copy-btn"
-                @click="copyText(activeSnippet, 'config-' + activeClient)"
-              >
-                <Check v-if="copiedTarget === 'config-' + activeClient" class="h-3.5 w-3.5 text-emerald-400" />
-                <Copy v-else class="h-3.5 w-3.5" />
-                <span>{{ copiedTarget === 'config-' + activeClient ? '已复制' : '一键复制' }}</span>
+          <div class="terminal">
+            <div class="terminal-bar">
+              <Terminal :size="15" />
+              <span>{{ activeClientMeta.fileLabel }}</span>
+              <button v-if="activeKey" class="reveal" :aria-label="reveal ? '隐藏密钥' : '显示密钥'" @click="reveal = !reveal">
+                <component :is="reveal ? EyeOff : Eye" :size="15" />
+              </button>
+              <button class="mcp-code-copy-btn" :disabled="!activeKey || busy" @click="copyText(activeSnippet,'config-' + activeClient)">
+                <component :is="copiedTarget === 'config-' + activeClient ? Check : Copy" :size="14" />
+                {{ copiedTarget === 'config-' + activeClient ? '已复制' : '复制配置' }}
               </button>
             </div>
-            <pre class="mcp-code-pre"><code>{{ activeSnippet }}</code></pre>
+            <pre tabindex="0" aria-label="配置预览"><code>{{ preview }}</code></pre>
           </div>
-
-          <!-- Quick Reference Row -->
-          <div class="mcp-meta-strip">
-            <button
-              type="button"
-              class="mcp-meta-chip"
-              title="点击复制 MCP 服务端点"
-              @click="copyText(endpoint, 'endpoint')"
-            >
-              <Link2 class="h-3.5 w-3.5" />
-              <span class="mcp-meta-k">服务地址</span>
-              <code class="mcp-meta-v">{{ endpoint }}</code>
-              <Check v-if="copiedTarget === 'endpoint'" class="h-3.5 w-3.5 text-emerald-500" />
-              <Copy v-else class="h-3 w-3 opacity-60" />
-            </button>
-            <div class="mcp-meta-chip mcp-meta-chip--static">
-              <span class="mcp-meta-k">协议</span>
-              <code class="mcp-meta-v">streamable-http</code>
-            </div>
-            <div class="mcp-meta-chip mcp-meta-chip--static">
-              <span class="mcp-meta-k">验证连接</span>
-              <span class="mcp-meta-v-text">连好后问 AI「列出 wxcollect 工具」</span>
-            </div>
+          <div class="client-meta">
+            <span v-if="activeKey" class="ready"><Check :size="14" />复制时会包含完整密钥</span>
+            <span v-else>填入密钥后可复制配置</span>
+            <button :title="endpoint" @click="copyText(endpoint,'endpoint')"><Link2 :size="15" />{{ copiedTarget === 'endpoint' ? '已复制' : '复制服务地址' }}</button>
           </div>
         </section>
+      </div>
 
-        <!-- STEP 03: Try Asking -->
-        <section class="mcp-card">
-          <div class="mcp-card-head mcp-card-head--wrap">
-            <div class="mcp-step-heading">
-              <span class="mcp-step-num">03</span>
-              <div>
-                <h2>接好之后，直接这样对 AI 说话</h2>
-                <p class="mcp-card-desc">
-                  不需要记任何工具名或参数，把下面任意一句话发给 WorkBuddy 就能马上出结果。
-                </p>
-              </div>
-            </div>
-
-            <div class="mcp-filter-pills">
-              <button
-                type="button"
-                class="mcp-filter-pill"
-                :class="{ 'mcp-filter-pill--active': activePromptCat === 'all' }"
-                @click="activePromptCat = 'all'"
-              >
-                全部
-              </button>
-              <button
-                type="button"
-                class="mcp-filter-pill"
-                :class="{ 'mcp-filter-pill--active': activePromptCat === 'xhs' }"
-                @click="activePromptCat = 'xhs'"
-              >
-                小红书
-              </button>
-              <button
-                type="button"
-                class="mcp-filter-pill"
-                :class="{ 'mcp-filter-pill--active': activePromptCat === 'wechat' }"
-                @click="activePromptCat = 'wechat'"
-              >
-                公众号 & 视频号
-              </button>
-              <button
-                type="button"
-                class="mcp-filter-pill"
-                :class="{ 'mcp-filter-pill--active': activePromptCat === 'external' }"
-                @click="activePromptCat = 'external'"
-              >
-                B 站 & 查库
-              </button>
-            </div>
+      <section ref="examples" class="examples">
+        <div class="section-head">
+          <span class="step">03</span>
+          <h2>验证连接，试用采集指令</h2>
+        </div>
+        <div class="test">
+          <div>
+            <h3><Radio :size="16" />免费验证连接</h3>
+            <p>{{ testPrompt }}</p>
           </div>
-
-          <div class="mcp-prompt-grid">
-            <article v-for="card in filteredPrompts" :key="card.id" class="mcp-prompt-card">
-              <div class="mcp-prompt-top">
-                <span class="mcp-prompt-tag">{{ card.platform }}</span>
-                <button
-                  type="button"
-                  class="mcp-prompt-copy"
-                  @click="copyText(card.prompt, 'prompt-' + card.id)"
-                >
-                  <Check v-if="copiedTarget === 'prompt-' + card.id" class="h-3.5 w-3.5 text-emerald-500" />
-                  <Copy v-else class="h-3.5 w-3.5" />
-                  <span>{{ copiedTarget === 'prompt-' + card.id ? '已复制' : '复制' }}</span>
-                </button>
-              </div>
-              <h3 class="mcp-prompt-title">{{ card.title }}</h3>
-              <p class="mcp-prompt-body">
-                <MessageSquareText class="mcp-prompt-quote-icon" aria-hidden="true" />
-                {{ card.prompt }}
-              </p>
-            </article>
-          </div>
-        </section>
-
-        <!-- Collapsible Full Capability Matrix -->
-        <section class="mcp-tools-accordion">
-          <button
-            type="button"
-            class="mcp-accordion-trigger"
-            :aria-expanded="showAllTools"
-            @click="showAllTools = !showAllTools"
-          >
-            <div class="mcp-accordion-left">
-              <span class="mcp-accordion-title">查看全部 {{ totalToolCount }} 项已开放工具能力</span>
-              <span class="mcp-accordion-sub">按平台分类 · 标注免费查库与实时采集能力</span>
-            </div>
-            <ChevronDown
-              class="h-4 w-4 transition-transform duration-200"
-              :class="{ 'rotate-180': showAllTools }"
-            />
+          <button class="secondary" @click="copyText(testPrompt, 'verify')">
+            <component :is="copiedTarget === 'verify' ? Check : Copy" :size="14" />
+            {{ copiedTarget === 'verify' ? '已复制' : '复制测试语句' }}
           </button>
+        </div>
+        <PromptGallery connected-page />
+      </section>
 
-          <div v-if="showAllTools" class="mcp-tools-grid">
-            <div v-for="grp in capabilityGroups" :key="grp.group" class="mcp-tool-group">
-              <div class="mcp-tool-group-hd">
-                <component :is="grp.icon" class="h-4 w-4" />
-                <h3>{{ grp.group }}</h3>
-                <span class="mcp-tool-count">{{ grp.tools.length }}</span>
-              </div>
-              <ul class="mcp-tool-items">
+      <section ref="tools" class="mcp-card tools">
+        <button class="mcp-accordion-trigger" :aria-expanded="showAllTools" @click="showAllTools = !showAllTools">
+          <Boxes :size="20" />全部 {{ totalToolCount }} 项工具<ChevronDown :size="18" />
+        </button>
+        <div v-if="showAllTools" class="tool-body">
+          <label class="tool-search"><Search :size="16" />
+            <input v-model="search" type="search" placeholder="搜索平台、工具名或用途" aria-label="搜索工具">
+          </label>
+          <p v-if="!visibleGroups.length">没有匹配的工具，请换个关键词。</p>
+          <div class="tool-grid">
+            <div v-for="grp in visibleGroups" :key="grp.group">
+              <h3><component :is="grp.icon" :size="16" />{{ grp.group }}</h3>
+              <ul>
                 <li v-for="tool in grp.tools" :key="tool.name" class="mcp-tool-item">
-                  <div class="mcp-tool-item-top">
-                    <code class="mcp-tool-name">{{ tool.name }}</code>
-                    <span
-                      class="mcp-tool-badge"
-                      :class="tool.badge.includes('免费') ? 'mcp-tool-badge--free' : tool.badge === '热点首选' ? 'mcp-tool-badge--hot' : ''"
-                    >
-                      {{ tool.badge }}
-                    </span>
-                  </div>
-                  <p class="mcp-tool-desc">{{ tool.desc }}</p>
+                  <code>{{ tool.name }}</code>
+                  <span :class="{ready:tool.badge.includes('免费')}">{{ tool.badge }}</span>
+                  <p>{{ tool.desc }}</p>
                 </li>
               </ul>
             </div>
           </div>
-        </section>
-      </div>
-
-      <!-- Footer -->
-      <footer class="mcp-footer">
-        <a href="https://ocworld.online" rel="noopener" class="mcp-footer-link">
-          <span>返回肥邱的 B612 主站</span>
-          <ArrowRight class="h-3.5 w-3.5" />
-        </a>
-        <span class="mcp-footer-note">数据按账号独立隔离 · 无需提供个人平台 Cookie</span>
+        </div>
+      </section>
+      <footer>
+        <a href="https://ocworld.online" rel="noopener">B612 主站 <ArrowUpRight :size="14" /></a>
+        <span>内容与密钥按账号独立管理</span>
       </footer>
     </div>
   </div>
 </template>
 
 <style scoped>
-.mcp-canvas {
-  position: relative;
-  min-height: calc(100vh - 58px);
-  overflow-x: hidden;
-  padding-bottom: 64px;
+.mcp-home {
+  color:var(--mcp-ink);
+  font-size:14px;
+  line-height:1.6;
 }
-
-.mcp-ambient {
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 420px;
-  pointer-events: none;
-  background: var(--mcp-ambient);
+.copy-error {
+  position:fixed;
+  z-index:45;
+  left:50%;
+  bottom:24px;
+  transform:translateX(-50%);
+  width:min(90%,440px);
+  padding:14px 18px;
+  color:var(--mcp-err-ink);
+  border:1px solid var(--mcp-err-border);
+  border-radius:14px;
+  background:var(--mcp-surface);
+  box-shadow:var(--mcp-shadow);
 }
+.guide { width:min(1200px,92%); margin:0 auto; }
+button,a,.platforms,.platforms li,.hero-links,.section-head,.balance-head,.numbers,.form-line,.presets,
+h3,.issued,.mcp-token-row,.client-tabs,.client-meta,.terminal-bar,.steps li,.empty,.ready,.test,
+.tool-search,footer { display:flex; align-items:center; gap:7px; }
+button,a { transition:background-color .18s,color .18s,border-color .18s,transform .18s; }
+button:hover:enabled,a:hover { color:var(--mcp-accent); }
+svg { flex-shrink:0; }
+p,.numbers,footer,.client-meta,.mcp-token-row,.empty,.count,.presets,.tool-body { color:var(--mcp-muted); }
+h1,h2,h3 { color:var(--mcp-ink); font-weight:700; line-height:1.4; text-wrap:pretty; }
+h2 { font-size:21px; letter-spacing:-.035em; }
+h3 { font-size:16px; }
+code,.step,.eyebrow { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
 
-.mcp-container {
-  position: relative;
-  max-width: 960px;
-  margin: 0 auto;
-  padding: clamp(28px, 5vw, 56px) clamp(16px, 3vw, 28px) 0;
-}
-
-/* Hero */
 .mcp-hero {
-  text-align: center;
-  max-width: 720px;
-  margin: 0 auto 36px;
+  position:relative;
+  isolation:isolate;
+  overflow:hidden;
+  text-align:center;
+  padding:clamp(20px,2.2vw,32px) 0 clamp(22px,2.4vw,36px);
 }
-
-.mcp-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--mcp-muted);
-  background: var(--mcp-surface);
-  border: 1px solid var(--mcp-border);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+.hero-orbit { --skyline:93%; position:absolute; inset:0; width:100%; height:100%; overflow:hidden; pointer-events:none; }
+.hero-text { position:relative; z-index:1; width:min(940px,92%); margin:auto; }
+.eyebrow {
+  display:inline-flex;
+  align-items:center;
+  padding:3px 12px;
+  gap:8px;
+  font-size:11px;
+  line-height:1.5;
+  letter-spacing:.055em;
+  color:var(--mcp-ink-2);
+  background:color-mix(in srgb,var(--mcp-bg) 68%,transparent);
+  border:1px solid var(--mcp-border);
+  border-radius:99px;
 }
-
-.mcp-title {
-  margin-top: 18px;
-  font-size: clamp(28px, 4.4vw, 42px);
-  font-weight: 750;
-  line-height: 1.16;
-  letter-spacing: -0.03em;
-  color: var(--mcp-ink);
+.eyebrow::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--b612-sun); }
+h1 { font-size:clamp(44px,4.3vw,64px); font-weight:850; line-height:1.2; letter-spacing:-.055em; margin-top:10px; }
+h1 span { white-space:nowrap; color:var(--mcp-accent); }
+@supports ((background-clip:text) or (-webkit-background-clip:text)) {
+  h1 span {
+    background-image:var(--b612-title);
+    background-color:var(--mcp-accent);
+    background-clip:text;
+    -webkit-background-clip:text;
+    color:transparent;
+  }
 }
-
-.mcp-subtitle {
-  margin-top: 14px;
-  font-size: clamp(14.5px, 1.8vw, 16px);
-  line-height: 1.7;
-  color: var(--mcp-muted);
+.hero-lead { font-size:15px; margin-top:7px; color:var(--mcp-ink-2); line-height:1.65; text-wrap:balance; }
+.platforms { margin-top:9px; gap:6px 17px; flex-wrap:wrap; justify-content:center; font-size:12px; color:var(--mcp-muted); }
+.platforms svg,.tokens h3 svg,.tool-grid h3 svg { color:var(--mcp-accent); }
+.hero-links { justify-content:center; gap:10px; margin-top:15px; flex-wrap:wrap; }
+.hero-links button,.hero-links a,.secondary,.primary,.mcp-code-copy-btn {
+  font-weight:600;
+  justify-content:center;
+  border-radius:999px;
+  font-size:13px;
+  padding:9px 17px;
+  line-height:1.4;
+  flex-shrink:0;
 }
-
-.mcp-subtitle strong {
-  color: var(--mcp-ink);
-  font-weight: 600;
+.hero-links button,.hero-links a {
+  min-height:38px;
+  background:color-mix(in srgb,var(--mcp-bg) 60%,transparent);
+  border:1px solid var(--mcp-border-strong);
 }
-
-.mcp-platform-strip {
-  margin-top: 22px;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
+.hero-links button:first-child,.primary,.secondary,.mcp-tab-btn[aria-pressed="true"] {
+  background:var(--mcp-primary);
+  border-color:var(--mcp-primary);
+  color:var(--mcp-primary-ink);
 }
-
-.mcp-platform-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--mcp-ink-2);
-  background: var(--mcp-surface);
-  border: 1px solid var(--mcp-border);
+.hero-links button:first-child:hover:enabled,.primary:hover:enabled,.secondary:hover:enabled,
+.mcp-tab-btn[aria-pressed="true"]:hover:enabled {
+  background:color-mix(in srgb,var(--mcp-primary) 84%,var(--mcp-accent));
+  color:var(--mcp-primary-ink);
 }
+.hero-links button:nth-child(2):hover,.hero-links a:hover { border-color:var(--mcp-accent); }
+.hero-links svg { width:14px; height:14px; }
+.hero-links svg:last-child { margin-left:3px; }
 
-.mcp-platform-chip[data-tone="rose"] svg { color: #e11d48; }
-.mcp-platform-chip[data-tone="emerald"] svg { color: #16a34a; }
-.mcp-platform-chip[data-tone="sky"] svg { color: #0284c7; }
-.mcp-platform-chip[data-tone="pink"] svg { color: #db2777; }
-.mcp-platform-chip[data-tone="amber"] svg { color: #d97706; }
-
-/* Banners */
-.mcp-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 11px 15px;
-  border-radius: 12px;
-  font-size: 13.5px;
-  margin-bottom: 18px;
-}
-
-.mcp-banner--error {
-  background: var(--mcp-err-bg);
-  border: 1px solid var(--mcp-err-border);
-  color: var(--mcp-err-ink);
-}
-
-.mcp-banner--ok {
-  background: var(--mcp-ok-bg);
-  border: 1px solid var(--mcp-ok-border);
-  color: var(--mcp-ok-ink);
-}
-
-/* Cards */
-.mcp-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-
+.setup { display:grid; grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr); gap:18px; }
 .mcp-card {
-  background: var(--mcp-surface);
-  border: 1px solid var(--mcp-border);
-  border-radius: 16px;
-  padding: clamp(20px, 3.2vw, 28px);
-  box-shadow: var(--mcp-shadow);
-}
-
-.mcp-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-}
-
-.mcp-card-head--wrap {
-  flex-wrap: wrap;
-  align-items: center;
-}
-
-.mcp-step-heading {
-  display: flex;
-  align-items: flex-start;
-  gap: 13px;
-}
-
-.mcp-step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  font-weight: 700;
-  background: var(--mcp-surface-muted);
-  color: var(--mcp-ink);
-  border: 1px solid var(--mcp-border);
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.mcp-step-heading h2 {
-  font-size: 17px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-  color: var(--mcp-ink);
-  line-height: 1.3;
-}
-
-.mcp-card-desc {
-  margin-top: 4px;
-  font-size: 13.5px;
-  color: var(--mcp-muted);
-  line-height: 1.55;
-}
-
-.mcp-quota-pill {
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--mcp-muted);
-  background: var(--mcp-surface-muted);
-  white-space: nowrap;
-}
-
-/* Step 1 Form */
-.mcp-key-form {
-  margin-top: 18px;
-}
-
-.mcp-input-group {
-  display: flex;
-  gap: 10px;
-  align-items: stretch;
-}
-
-.mcp-input {
-  flex: 1;
-  min-width: 0;
-  height: 42px;
-  padding: 0 14px;
-  border-radius: 10px;
-  border: 1px solid var(--mcp-border-strong);
-  background: var(--mcp-surface-subtle);
-  color: var(--mcp-ink);
-  font-size: 14px;
-  outline: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
-}
-
-.mcp-input:focus {
-  border-color: var(--mcp-ink);
-  background: var(--mcp-surface);
-  box-shadow: 0 0 0 3px var(--mcp-focus-ring);
-}
-
-.mcp-btn-primary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  height: 42px;
-  padding: 0 18px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: var(--mcp-primary);
-  color: var(--mcp-primary-ink);
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: opacity 0.15s ease, transform 0.12s ease;
-}
-
-.mcp-btn-primary:hover:not(:disabled) {
-  opacity: 0.9;
-}
-
-.mcp-btn-primary:active:not(:disabled) {
-  transform: scale(0.99);
-}
-
-.mcp-btn-primary:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.mcp-btn-secondary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 38px;
-  padding: 0 14px;
-  border-radius: 9px;
-  border: 1px solid var(--mcp-border-strong);
-  background: var(--mcp-surface);
-  color: var(--mcp-ink);
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease;
-}
-
-.mcp-btn-secondary:hover {
-  background: var(--mcp-surface-muted);
-}
-
-.mcp-preset-row {
-  margin-top: 10px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.mcp-preset-label {
-  font-size: 12px;
-  color: var(--mcp-muted);
-}
-
-.mcp-preset-chip {
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--mcp-border);
-  background: transparent;
-  color: var(--mcp-muted);
-  font-size: 12px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.mcp-preset-chip:hover {
-  border-color: var(--mcp-border-strong);
-  color: var(--mcp-ink);
-}
-
-.mcp-preset-chip--active {
-  background: var(--mcp-primary);
-  border-color: var(--mcp-primary);
-  color: var(--mcp-primary-ink);
-}
-
-/* Secret Reveal */
-.mcp-secret-reveal {
-  margin-top: 18px;
-  padding: 16px 18px;
-  border-radius: 12px;
-  border: 1px solid var(--mcp-secret-border);
-  background: var(--mcp-secret-bg);
-}
-
-.mcp-secret-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.mcp-secret-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--mcp-secret-ink);
-}
-
-.mcp-secret-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: #10b981;
-  flex-shrink: 0;
-}
-
-.mcp-secret-synced {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--mcp-ok-ink);
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(16, 185, 129, 0.16);
-  white-space: nowrap;
-}
-
-.mcp-secret-code {
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--mcp-secret-code-bg);
-  border: 1px solid rgba(16, 185, 129, 0.24);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
-  word-break: break-all;
-  color: var(--mcp-ink);
-  user-select: all;
-}
-
-.mcp-secret-actions {
-  margin-top: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.mcp-secret-actions .mcp-btn-primary {
-  height: 38px;
-  font-size: 13px;
-}
-
-/* Existing Tokens */
-.mcp-token-list-wrap {
-  margin-top: 20px;
-  padding-top: 16px;
-  border-top: 1px solid var(--mcp-border);
-}
-
-.mcp-sub-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--mcp-muted);
-  margin-bottom: 10px;
-}
-
-.mcp-token-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mcp-token-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: var(--mcp-surface-subtle);
-  border: 1px solid var(--mcp-border);
-}
-
-.mcp-token-info {
-  min-width: 0;
-}
-
-.mcp-token-name-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.mcp-token-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--mcp-ink);
-}
-
-.mcp-token-prefix {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  padding: 1px 7px;
-  border-radius: 6px;
-  background: var(--mcp-hover-bg);
-  color: var(--mcp-ink-2);
-}
-
-.mcp-token-meta {
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--mcp-muted);
-}
-
-.mcp-btn-danger-ghost {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--mcp-muted);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: all 0.15s ease;
-}
-
-.mcp-btn-danger-ghost:hover:not(:disabled) {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.1);
-  border-color: rgba(239, 68, 68, 0.24);
-}
-
-/* Step 2 Tabs & Code Window */
-.mcp-tab-bar {
-  margin-top: 18px;
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 11px;
-  background: var(--mcp-surface-muted);
-  border: 1px solid var(--mcp-border);
-}
-
-.mcp-tab-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 7px 13px;
-  border-radius: 8px;
-  border: 0;
-  background: transparent;
-  color: var(--mcp-muted);
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: all 0.15s ease;
-}
-
-.mcp-tab-btn:hover {
-  color: var(--mcp-ink);
-}
-
-.mcp-tab-btn--active {
-  background: var(--mcp-active-bg);
-  color: var(--mcp-ink);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
-}
-
-.mcp-tab-badge {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--mcp-ok-bg);
-  color: var(--mcp-ok-ink);
-}
-
-.mcp-mini-steps {
-  margin-top: 16px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.mcp-mini-step {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--mcp-surface-subtle);
-  border: 1px solid var(--mcp-border);
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--mcp-ink-2);
-}
-
-.mcp-mini-idx {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  background: var(--mcp-primary);
-  color: var(--mcp-primary-ink);
-  font-size: 11px;
-  font-weight: 700;
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.mcp-code-window {
-  margin-top: 14px;
-  border-radius: 12px;
-  overflow: hidden;
-  background: #0d0e11;
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  box-shadow: 0 12px 30px -16px rgba(0, 0, 0, 0.45);
-}
-
-.mcp-code-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
-  background: #16181d;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.mcp-code-bar-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.mcp-window-dots {
-  display: inline-flex;
-  gap: 5px;
-  margin-right: 4px;
-}
-
-.mcp-window-dots i {
-  width: 9px;
-  height: 9px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.2);
-}
-
-.mcp-code-filename {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  color: #a1a1aa;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mcp-code-injected {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(16, 185, 129, 0.18);
-  color: #34d399;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.mcp-code-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f4f4f5;
-  font-size: 12px;
-  font-weight: 550;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background-color 0.15s ease;
-}
-
-.mcp-code-copy-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.mcp-code-pre {
-  margin: 0;
-  padding: 16px 18px;
-  overflow-x: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.65;
-  color: #e4e4e7;
-}
-
-.mcp-meta-strip {
-  margin-top: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.mcp-meta-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--mcp-border);
-  background: var(--mcp-surface-subtle);
-  color: var(--mcp-ink-2);
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 0.15s ease;
-}
-
-.mcp-meta-chip:hover {
-  border-color: var(--mcp-border-strong);
-}
-
-.mcp-meta-chip--static {
-  cursor: default;
-}
-
-.mcp-meta-chip--static:hover {
-  border-color: var(--mcp-border);
-}
-
-.mcp-meta-k {
-  color: var(--mcp-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.mcp-meta-v {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
-  color: var(--mcp-ink);
-  overflow-wrap: anywhere;
-}
-
-.mcp-meta-v-text {
-  color: var(--mcp-ink-2);
-}
-
-/* Step 3 Prompt Cards */
-.mcp-filter-pills {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.mcp-filter-pill {
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--mcp-border);
-  background: transparent;
-  color: var(--mcp-muted);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.mcp-filter-pill--active {
-  background: var(--mcp-primary);
-  border-color: var(--mcp-primary);
-  color: var(--mcp-primary-ink);
-}
-
-.mcp-prompt-grid {
-  margin-top: 18px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.mcp-prompt-card {
-  display: flex;
-  flex-direction: column;
-  padding: 15px 16px;
-  border-radius: 12px;
-  background: var(--mcp-surface-subtle);
-  border: 1px solid var(--mcp-border);
-  transition: border-color 0.15s ease;
-}
-
-.mcp-prompt-card:hover {
-  border-color: var(--mcp-border-strong);
-}
-
-.mcp-prompt-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.mcp-prompt-tag {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--mcp-ink-2);
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--mcp-hover-bg);
-}
-
-.mcp-prompt-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 9px;
-  border-radius: 7px;
-  border: 1px solid var(--mcp-border);
-  background: var(--mcp-surface);
-  color: var(--mcp-ink-2);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.mcp-prompt-copy:hover {
-  background: var(--mcp-surface-muted);
-}
-
-.mcp-prompt-title {
-  margin-top: 10px;
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--mcp-ink);
-}
-
-.mcp-prompt-body {
-  margin-top: 6px;
-  font-size: 13px;
-  line-height: 1.65;
-  color: var(--mcp-muted);
-}
-
-.mcp-prompt-quote-icon {
-  display: inline-block;
-  width: 13px;
-  height: 13px;
-  margin-right: 4px;
-  vertical-align: -2px;
-  opacity: 0.55;
-}
-
-/* Accordion Tools */
-.mcp-tools-accordion {
-  border-radius: 16px;
-  background: var(--mcp-surface);
-  border: 1px solid var(--mcp-border);
-  overflow: hidden;
-}
-
-.mcp-accordion-trigger {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 18px 24px;
-  border: 0;
-  background: transparent;
-  color: var(--mcp-ink);
-  text-align: left;
-  cursor: pointer;
-}
-
-.mcp-accordion-left {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.mcp-accordion-title {
-  font-size: 14.5px;
-  font-weight: 650;
-}
-
-.mcp-accordion-sub {
-  font-size: 12.5px;
-  color: var(--mcp-muted);
-}
-
-.mcp-tools-grid {
-  padding: 20px 24px 24px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  border-top: 1px solid var(--mcp-border);
-}
-
-.mcp-tool-group {
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: var(--mcp-surface-subtle);
-  border: 1px solid var(--mcp-border);
-}
-
-.mcp-tool-group-hd {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: 10px;
-  color: var(--mcp-ink);
-}
-
-.mcp-tool-group-hd h3 {
-  font-size: 13.5px;
-  font-weight: 650;
-}
-
-.mcp-tool-count {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: var(--mcp-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-.mcp-tool-items {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.mcp-tool-item-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.mcp-tool-name {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--mcp-ink);
-}
-
-.mcp-tool-badge {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--mcp-hover-bg);
-  color: var(--mcp-muted);
-  white-space: nowrap;
-}
-
-.mcp-tool-badge--free {
-  background: var(--mcp-ok-bg);
-  color: var(--mcp-ok-ink);
-}
-
-.mcp-tool-badge--hot {
-  background: var(--mcp-hot-bg);
-  color: var(--mcp-hot-ink);
-}
-
-.mcp-tool-desc {
-  margin-top: 2px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--mcp-muted);
-}
-
-/* Footer */
-.mcp-footer {
-  margin-top: 32px;
-  padding-top: 20px;
-  border-top: 1px solid var(--mcp-border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
-  color: var(--mcp-muted);
-}
-
-.mcp-footer-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--mcp-ink-2);
-  text-decoration: none;
-  font-weight: 500;
-}
-
-.mcp-footer-link:hover {
-  color: var(--mcp-ink);
-}
-
-@media (max-width: 720px) {
-  .mcp-input-group {
-    flex-direction: column;
-  }
-  .mcp-mini-steps {
-    grid-template-columns: 1fr;
-  }
-  .mcp-prompt-grid,
-  .mcp-tools-grid {
-    grid-template-columns: 1fr;
-  }
-  .mcp-window-dots {
-    display: none;
-  }
-  .mcp-meta-chip {
-    max-width: 100%;
-    flex-wrap: wrap;
-  }
+  padding:clamp(18px,1.9vw,26px);
+  min-width:0;
+  border-radius:16px;
+  background:var(--mcp-surface);
+  border:1px solid var(--mcp-border);
+}
+.section-head { gap:11px; margin-bottom:17px; flex-wrap:wrap; }
+.step {
+  display:grid;
+  place-items:center;
+  width:31px;
+  height:31px;
+  flex:none;
+  font-size:12px;
+  line-height:1;
+  font-weight:600;
+  border-radius:50%;
+  color:var(--mcp-accent);
+  background:color-mix(in srgb,var(--mcp-accent) 10%,transparent);
+  border:1px solid color-mix(in srgb,var(--mcp-accent) 20%,transparent);
+}
+.count,.paste,.issued button,.terminal-bar span,.mcp-accordion-trigger svg:last-child { margin-left:auto; }
+.count,.paste { font-size:13px; }
+.paste,.client-meta button,.issued button { color:var(--mcp-accent); }
+.paste:hover,.client-meta button:hover,.issued button:hover { text-decoration:underline; text-underline-offset:4px; }
+.mcp-balance {
+  border:1px solid var(--mcp-border);
+  background:linear-gradient(115deg,color-mix(in srgb,var(--mcp-accent) 9%,transparent),transparent 84%),var(--mcp-surface-subtle);
+  border-radius:12px;
+  padding:10px 15px;
+}
+.balance-head { gap:6px 12px; flex-wrap:wrap; font-size:13px; color:var(--mcp-ink-2); }
+.balance-head strong { font-size:24px; font-variant-numeric:tabular-nums; font-weight:750; color:var(--mcp-accent); line-height:1.25; letter-spacing:-.03em; }
+.balance-head button { color:var(--mcp-muted); padding:8px; margin-left:auto; margin-right:-7px; }
+.numbers { flex-wrap:wrap; gap:3px 15px; color:var(--mcp-ink-2); font-size:12px; margin-top:3px; font-variant-numeric:tabular-nums; }
+.mcp-balance p { font-size:12px; margin-top:5px; }
+.mcp-key-form { margin:17px 0 13px; }
+.mcp-key-form label,.tokens h3 { font-size:14px; font-weight:550; color:var(--mcp-ink-2); }
+.form-line { margin:9px 0 11px; gap:10px; }
+.mcp-input,.old-token input,.tool-search {
+  min-width:0;
+  width:100%;
+  background:var(--mcp-surface-subtle);
+  border:1px solid var(--mcp-border-strong);
+  border-radius:11px;
+  height:43px;
+  padding:0 13px;
+  color:var(--mcp-ink);
+  outline:0;
+}
+.mcp-input:focus,.old-token input:focus,.tool-search:focus-within { border-color:var(--mcp-accent); box-shadow:0 0 0 3px var(--mcp-focus-ring); }
+.primary { height:43px; }
+.presets { flex-wrap:wrap; font-size:12px; }
+.presets button {
+  border-radius:999px;
+  padding:5px 10px;
+  border:1px solid var(--mcp-border);
+  color:var(--mcp-muted);
+}
+.presets button[aria-pressed="true"] {
+  background:var(--mcp-surface-muted);
+  border-color:var(--mcp-border-strong);
+  color:var(--mcp-ink);
+}
+.presets button:not([aria-pressed="true"]):hover {
+  border-color:var(--mcp-accent);
+}
+.issued,.success,.error,.hint,.old-token p { font-size:13px; margin-top:9px; overflow-wrap:anywhere; }
+.issued { flex-wrap:wrap; }
+.success,.ready { color:var(--mcp-ok-ink); }
+.error,.danger,.remove:hover:enabled { color:var(--mcp-err-ink); }
+.tokens { border-top:1px solid var(--mcp-border); padding-top:16px; margin-top:18px; }
+.tokens h3 { margin-bottom:6px; }
+.empty { align-items:flex-start; padding-top:9px; line-height:1.75; font-size:13px; }
+.empty svg { margin-top:3px; }
+.mcp-token-row { justify-content:space-between; padding:11px 0; font-size:12px; overflow-wrap:anywhere; }
+.mcp-token-row + li { border-top:1px solid var(--mcp-border); }
+.mcp-token-row b { font-size:14px; margin-right:9px; font-weight:550; color:var(--mcp-ink); }
+.mcp-token-row p { margin-top:3px; }
+.mcp-token-row button { white-space:nowrap; padding:5px 0; }
+.confirm { display:flex; gap:0 15px; flex-wrap:wrap; justify-content:flex-end; }
+.confirm span { width:100%; text-align:right; }
+.old-token { margin-bottom:18px; }
+.client-tabs { padding:4px; border-radius:999px; background:var(--mcp-surface-subtle); border:1px solid var(--mcp-border); gap:2px; }
+.mcp-tab-btn { padding:7px 3px; flex:1; white-space:nowrap; justify-content:center; border-radius:999px; font-size:13px; color:var(--mcp-muted); }
+.mcp-tab-btn[aria-pressed="true"] { color:var(--mcp-primary-ink); font-weight:600; }
+.steps { margin:14px 0; font-size:13px; line-height:1.65; color:var(--mcp-ink-2); }
+.steps li { gap:10px; align-items:baseline; }
+.steps li + li { margin-top:5px; }
+.steps span { width:18px; height:18px; border-radius:50%; text-align:center; font:11px/16px ui-monospace,monospace; flex-shrink:0; color:var(--mcp-accent); border:1px solid var(--mcp-border-strong); }
+.terminal {
+  background:#0a0d12;
+  color:var(--b612-cream);
+  border:1px solid var(--mcp-border);
+  border-radius:12px;
+  overflow:hidden;
+}
+.terminal-bar {
+  padding:8px 13px;
+  background:var(--b612-forest);
+  border-bottom:1px solid #ffffff14;
+  color:#b8c7db;
+}
+.terminal-bar > svg { color:var(--b612-sun); }
+.terminal-bar span { flex:1; min-width:0; font:12px ui-monospace,monospace; overflow-wrap:anywhere; }
+.terminal-bar .mcp-code-copy-btn {
+  color:var(--b612-forest);
+  background:var(--b612-cream);
+  font-size:12px;
+  padding:5px 12px;
+  min-height:31px;
+}
+.terminal-bar .mcp-code-copy-btn:hover:enabled { color:var(--b612-forest); background:#a9d9ff; }
+.reveal { padding:6px; }
+.reveal:hover:enabled { color:var(--b612-cream); }
+.terminal button:focus-visible { outline-color:#8ecbff; }
+pre {
+  font:12.5px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;
+  padding:14px 17px;
+  overflow:auto;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  max-height:262px;
+  scrollbar-color:#526173 transparent;
+  scrollbar-width:thin;
+  color:#c7ddfa;
+}
+.client-meta { justify-content:space-between; flex-wrap:wrap; font-size:12px; margin-top:12px; }
+.examples,.tools { scroll-margin-top:100px; }
+.examples { margin-top:42px; }
+.test {
+  padding:21px 24px;
+  border-radius:16px;
+  border:1px solid var(--mcp-border);
+  gap:24px;
+  justify-content:space-between;
+  background:linear-gradient(110deg,color-mix(in srgb,var(--mcp-accent) 9%,transparent),transparent 70%),var(--mcp-surface);
+}
+.test h3 { color:var(--mcp-accent); }
+.test p { margin-top:8px; font-size:14px; color:var(--mcp-ink-2); overflow-wrap:anywhere; line-height:1.75; }
+.tools { padding:0; }
+.mcp-accordion-trigger { padding:21px 24px; width:100%; gap:12px; font-size:16px; font-weight:600; }
+.mcp-accordion-trigger[aria-expanded="true"] svg:last-child { transform:rotate(180deg); }
+.tool-body { padding:0 24px 18px; }
+.tool-search { margin:0 0 16px; color:var(--mcp-muted); }
+.tool-search input { width:100%; min-width:0; color:var(--mcp-ink); outline:none; }
+.tool-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:26px 42px; margin:26px 0 8px; }
+.tool-grid h3 { margin-bottom:9px; }
+.mcp-tool-item { padding:10px 0; font-size:13px; overflow-wrap:anywhere; border-top:1px solid var(--mcp-border); }
+.mcp-tool-item code { color:var(--mcp-ink-2); margin-right:10px; }
+.mcp-tool-item span { display:inline-block; font-size:12px; }
+.mcp-tool-item p { margin-top:3px; }
+footer { padding:27px 0 39px; justify-content:space-between; font-size:13px; }
+@media (prefers-reduced-motion:no-preference) {
+  .hero-text,.setup > section { animation:guide-enter .42s cubic-bezier(.23,.78,.27,1) both; }
+  .setup > .keys { animation-delay:.05s; }
+  .setup > .client { animation-delay:.1s; }
+  .hero-links button svg:last-child,.mcp-accordion-trigger svg:last-child { transition:transform .2s ease; }
+  .hero-links button:hover svg:last-child { transform:translate(2px,2px); }
+  .primary:active:enabled,.mcp-code-copy-btn:active:enabled,.secondary:active:enabled { transform:scale(.97); }
+}
+@media (hover:hover) and (prefers-reduced-motion:no-preference) {
+}
+@keyframes guide-enter {
+  from { transform:translateY(9px); opacity:0; }
+  to { transform:translateY(0); opacity:1; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .mcp-home :is(button,a,article),.animate-spin { transition:none; animation:none; }
+}
+@media (forced-colors:active) {
+  h1 span { color:CanvasText; background:none; }
+}
+@media (max-width:1050px) {
+  .setup { gap:14px; }
+  .presets { gap:5px; }
+  .presets button { padding:5px 7px; }
+}
+@media (max-width:900px) {
+  .setup { grid-template-columns:minmax(0,1fr); }
+  .hero-lead { font-size:14px; }
+  .guide { max-width:760px; }
+  .mcp-input,.old-token input,.tool-search input { font-size:16px; }
+}
+@media (max-width:700px) {
+  .guide { width:min(92%,560px); }
+  .mcp-hero { padding:20px 0 22px; }
+  .eyebrow { font-size:10px; letter-spacing:.03em; padding:2px 10px; }
+  h1 { font-size:clamp(29px,8.4vw,41px); margin-top:9px; }
+  .hero-lead { font-size:13px; margin:7px auto 0; max-width:30em; }
+  .hero-links { gap:9px; margin-top:12px; }
+  .hero-links button,.hero-links a { font-size:12px; gap:5px; min-height:36px; padding:8px 13px; }
+  .hero-links svg:last-child { margin:0; }
+  .platforms { display:none; }
+  .section-head { margin-bottom:13px; gap:9px; }
+  .step { font-size:12px; width:27px; height:27px; }
+  h2 { font-size:18px; }
+  .mcp-balance { padding:8px 13px; }
+  .numbers { gap:2px 10px; }
+  .mcp-key-form,.tokens { margin-top:13px; }
+  .tokens { padding-top:13px; }
+  .mcp-token-row { flex-wrap:wrap; }
+  .mcp-token-row button,.paste,.client-meta button { min-height:34px; }
+  .primary { padding:8px 12px; gap:4px; }
+  .steps { font-size:13px; }
+  pre { font-size:12px; padding:12px; }
+  .client-tabs { display:grid; grid-template-columns:1fr 1fr; border-radius:14px; }
+  .terminal-bar { padding:8px; }
+  .terminal-bar span { font-size:11px; }
+  .terminal-bar > svg { display:none; }
+  .examples,.tools { scroll-margin-top:122px; }
+  .examples { margin-top:30px; }
+  .test { flex-direction:column; padding:18px 20px; align-items:flex-start; gap:13px; }
+  .test p { font-size:13px; }
+  .tool-grid { grid-template-columns:minmax(0,1fr); gap:12px; }
+  .tool-body { padding:0 18px 12px; }
+  footer { font-size:12px; flex-wrap:wrap; }
+}
+@media (max-width:370px) {
+  .mcp-card:not(.tools) { padding:15px; }
+  .primary svg { display:none; }
+  .mcp-balance { padding:8px 10px; }
+  .count,.paste { font-size:12px; }
 }
 </style>

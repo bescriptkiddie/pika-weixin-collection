@@ -30,8 +30,23 @@ function hostedIcons(): Plugin {
     name: 'hosted-icons',
     apply: 'build',
     generateBundle() {
-      for (const fileName of ['manifest.webmanifest','apple-touch-icon.png','pwa-192.png','pwa-512.png','vite.svg']) {
-        this.emitFile({ type: 'asset', fileName, source: fs.readFileSync(path.resolve(__dirname, 'public', fileName)) })
+      const logo = 'b612-planet.svg'
+      const files = [
+        'manifest.webmanifest', 'apple-touch-icon.png', 'pwa-192.png', 'pwa-512.png',
+        'favicon.ico', 'b612-favicon.png', 'b612-xiaop.webp', logo,
+      ]
+      for (const fileName of files) {
+        const source = fs.readFileSync(path.resolve(__dirname, 'public', fileName))
+        this.emitFile({ type: 'asset', fileName, source })
+        // 已打开的旧版页面仍会从旧地址读取页头图标。
+        if (fileName === logo) {
+          for (const old of ['vite.svg', 'wxcollect-orbit-v1.svg']) {
+            this.emitFile({ type: 'asset', fileName: old, source })
+          }
+        }
+        if (fileName === 'b612-favicon.png') {
+          this.emitFile({ type: 'asset', fileName: 'wxcollect-orbit-v1-32.png', source })
+        }
       }
     },
   }

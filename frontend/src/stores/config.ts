@@ -10,10 +10,20 @@
 //   刷新后主题偏好和隐藏列表都会恢复。
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { readingStorage } from '@/site/session'
+import { isHosted, readingStorage } from '@/site/session'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { normalizeFeedTheme, type FeedThemeId } from '@/themes/feed-themes'
+
+// 仅保留浏览器的外观偏好，登录切换仍会清理账号数据。
+function defaultTheme() {
+  if (!isHosted) return 'system'
+  try {
+    const saved = localStorage.getItem('wxcollect-appearance')
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
+  } catch { /* Storage may be disabled. */ }
+  return 'dark'
+}
 
 export const useConfigStore = defineStore(
   'config',
@@ -23,7 +33,7 @@ export const useConfigStore = defineStore(
     const hiddenAccounts = ref<string[]>([])
 
     // 当前主题设置：'light' | 'dark' | 'system'（跟随操作系统）
-    const theme = ref<'light' | 'dark' | 'system'>('system')
+    const theme = ref<'light' | 'dark' | 'system'>(defaultTheme())
 
     // 文章 Feed 区界面预设（奶白网格 / 简约 / 蓝青等），持久化到 localStorage
     const feedTheme = ref<FeedThemeId>('cream-mesh')
@@ -61,6 +71,9 @@ export const useConfigStore = defineStore(
     function setTheme(t: 'light' | 'dark' | 'system') {
       theme.value = t
       applyTheme(t)
+      if (isHosted) {
+        try { localStorage.setItem('wxcollect-appearance', t) } catch { /* Private browsing. */ }
+      }
     }
 
     /**
@@ -77,6 +90,10 @@ export const useConfigStore = defineStore(
         // 跟随系统：读取操作系统的颜色偏好设置
         const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
         root.classList.toggle('dark', prefersDark)
+      }
+      if (isHosted) {
+        document.querySelector('meta[name="theme-color"]')?.setAttribute('content',
+          root.classList.contains('dark') ? '#090a0d' : '#f7f8fb')
       }
     }
 
@@ -96,6 +113,8 @@ export const useConfigStore = defineStore(
 
     function initTheme() {
       feedTheme.value = normalizeFeedTheme(feedTheme.value)
+      // 托管站只沿用主动设置的外观，忽略持久化状态里旧版的默认值。
+      if (isHosted) theme.value = defaultTheme()
       applyTheme(theme.value)
       applyFeedTheme(feedTheme.value)
     }

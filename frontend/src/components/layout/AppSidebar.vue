@@ -2,12 +2,13 @@
 import { computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { isHosted, isMember, memberPage } from '@/site/session'
-import { Link as LinkIcon, Activity, UserRound, Plug, Video, Database, Settings, ScrollText, ChevronLeft, ChevronRight, Workflow, Radio, BarChart3 } from 'lucide-vue-next'
+import { Link as LinkIcon, ArrowLeft, Activity, UserRound, Plug, Video, Database, Settings, ScrollText, ChevronLeft, ChevronRight, Workflow, Radio, BarChart3 } from 'lucide-vue-next'
 import { useArticlesStore } from '@/stores/articles'
 import { useConfigStore } from '@/stores/config'
 import { useContentItemsStore } from '@/stores/contentItems'
 import ThemeToggle from './ThemeToggle.vue'
 import FeedThemePicker from './FeedThemePicker.vue'
+import '@/styles/b612-workspace.css'
 
 const props = defineProps<{
   collapsed: boolean
@@ -26,6 +27,7 @@ const route = useRoute()
 const articlesStore = useArticlesStore()
 const configStore = useConfigStore()
 const contentItemsStore = useContentItemsStore()
+const showB612Brand = computed(() => isHosted && configStore.feedTheme === 'cream-mesh')
 
 const navGroups = [
   {
@@ -114,15 +116,18 @@ function selectSourceType(type: string) {
     class="app-sidebar-shell flex h-full flex-col transition-[width] duration-300 ease-out"
     :class="collapsed ? 'w-14' : 'w-56'"
   >
-    <div class="relative z-[1] flex h-full min-h-0 flex-col">
+    <div class="app-sidebar-inner relative z-[1] flex h-full min-h-0 flex-col">
       <div
         class="app-sidebar-brand"
         :class="collapsed ? 'justify-center px-2' : ''"
       >
-        <div class="app-sidebar-logo">
+        <img v-if="showB612Brand" :src="'/b612-planet.svg'" :alt="collapsed ? '肥邱的 B612' : ''" width="42" height="36" />
+        <div v-else class="app-sidebar-logo">
           <Database class="h-4 w-4" />
         </div>
-        <span v-if="!collapsed" class="app-sidebar-title">内容中枢</span>
+        <span v-if="!collapsed" class="app-sidebar-title">
+          <small v-if="showB612Brand">肥邱的 B612</small>内容中枢
+        </span>
       </div>
 
       <div v-if="isHosted" class="px-2 pt-2">
@@ -131,9 +136,10 @@ function selectSourceType(type: string) {
           class="app-sidebar-link"
           :class="collapsed ? 'app-sidebar-link--collapsed' : ''"
           :title="collapsed ? '返回 MCP 接入中心' : ''"
+          aria-label="返回 MCP 接入中心"
         >
-          <Plug class="h-4 w-4 shrink-0" />
-          <span v-if="!collapsed">← MCP 接入中心</span>
+          <component :is="showB612Brand ? ArrowLeft : Plug" class="h-4 w-4 shrink-0" />
+          <span v-if="!collapsed">{{ showB612Brand ? 'MCP 接入中心' : '← MCP 接入中心' }}</span>
         </router-link>
       </div>
 
@@ -152,6 +158,7 @@ function selectSourceType(type: string) {
               collapsed ? 'app-sidebar-link--collapsed' : '',
             ]"
             :title="collapsed ? item.name : ''"
+            :aria-label="item.name"
           >
             <component :is="item.icon" class="h-4 w-4 shrink-0" />
             <span v-if="!collapsed">{{ item.name }}</span>

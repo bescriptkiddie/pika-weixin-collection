@@ -108,6 +108,9 @@ class WorkerTests(unittest.TestCase):
         data.mkdir()
         (data / "id_info.json").write_text('{"token":"test-one","cookie":"test-cookie"}')
         (data / "name2fakeid.json").write_text("{}")
+        # This test synchronizes on a mocked provider event within 3s. Do not
+        # add production's random 2.5–3.5s preflight delay to that wait.
+        (data / "crawl_policy.json").write_text(json.dumps({"page_delay_seconds": 0}))
         env = patch.dict(os.environ, WXCOLLECT_ACCOUNT="alice", WXCOLLECT_AUDIT_DB=str(root / "audit.db"))
         env.start()
         cls.addClassCleanup(env.stop)

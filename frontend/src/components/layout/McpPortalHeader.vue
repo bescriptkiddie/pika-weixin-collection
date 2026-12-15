@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { LayoutGrid, LogOut, Sparkles, UserRound } from 'lucide-vue-next'
+import { LayoutGrid, LogOut, UserRound } from 'lucide-vue-next'
+import B612Brand from './B612Brand.vue'
 import ThemeToggle from './ThemeToggle.vue'
 import { announceSessionChange, isMember, resumeAt, siteRequest, viewer } from '@/site/session'
 
@@ -24,211 +25,76 @@ async function handleLogout() {
 <template>
   <header class="portal-header">
     <div class="portal-header-inner">
-      <router-link to="/mcp" class="portal-brand">
-        <span class="portal-brand-mark" aria-hidden="true">
-          <Sparkles class="h-4 w-4" />
-        </span>
-        <span class="portal-brand-text">内容采集 MCP</span>
-        <span class="portal-live-pill">
-          <span class="portal-live-dot" aria-hidden="true" />
-          在线 · 20 工具
-        </span>
+      <router-link to="/mcp" class="portal-brand" aria-label="肥邱的 B612 · 接入指南">
+        <B612Brand />
       </router-link>
-
       <nav class="portal-nav" aria-label="主导航">
-        <router-link
-          to="/mcp"
-          class="portal-nav-link portal-nav-link--guide"
-          :class="{ 'portal-nav-link--active': route.path === '/mcp' }"
-        >
-          接入指南
-        </router-link>
-        <router-link
-          to="/account"
-          class="portal-nav-link"
-          :class="{ 'portal-nav-link--active': route.path === '/account' }"
-        >
-          <UserRound class="h-3.5 w-3.5" />
-          <span>{{ viewer?.username || '账号' }}</span>
-        </router-link>
-        <router-link
-          v-if="!isMember"
-          to="/pool"
-          class="portal-nav-link portal-nav-link--subtle"
-          title="进入数据后台与高级管理"
-        >
-          <LayoutGrid class="h-3.5 w-3.5" />
-          <span class="portal-admin-label">管理后台</span>
-        </router-link>
-
-        <span class="portal-divider" aria-hidden="true" />
-
-        <ThemeToggle class="portal-icon-btn" />
-
-        <button
-          type="button"
-          class="portal-icon-btn"
-          :disabled="loggingOut"
-          title="退出登录"
-          aria-label="退出登录"
-          @click="handleLogout"
-        >
-          <LogOut class="h-4 w-4" />
-        </button>
+        <router-link to="/mcp" :class="{ active: route.path === '/mcp' }">接入指南</router-link>
+        <router-link to="/weekly" aria-label="小红书爆款周报">爆款周报</router-link>
+        <router-link to="/account" :class="{ active: route.path === '/account' }">账号设置</router-link>
       </nav>
+      <div class="portal-actions">
+        <router-link to="/account" class="name" :title="viewer?.username" aria-label="当前账号">
+          <UserRound :size="15" />
+          <span>{{ viewer?.username }}</span>
+        </router-link>
+        <router-link v-if="!isMember" to="/pool" class="workspace" aria-label="管理后台" title="进入数据后台与高级管理">
+          <LayoutGrid :size="15" />
+          <span>管理后台</span>
+        </router-link>
+        <ThemeToggle class="action" />
+        <button type="button" class="action" :disabled="loggingOut" title="退出登录" aria-label="退出登录" @click="handleLogout">
+          <LogOut :size="16" />
+        </button>
+      </div>
     </div>
   </header>
 </template>
 
 <style scoped>
 .portal-header {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  height: 58px;
-  border-bottom: 1px solid var(--mcp-border);
-  background: var(--mcp-header-bg);
-  backdrop-filter: blur(14px) saturate(160%);
-  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  position:sticky; top:0; z-index:30; flex:none; background:var(--mcp-header-bg);
+  backdrop-filter:blur(12px); border-bottom:1px solid var(--mcp-border);
 }
-
 .portal-header-inner {
-  max-width: 1040px;
-  height: 100%;
-  margin: 0 auto;
-  padding: 0 clamp(14px, 3vw, 28px);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  width:min(1280px,90%); margin:auto; min-height:72px; display:grid;
+  grid-template-columns:1fr auto 1fr; align-items:center; gap:16px;
+  color:var(--mcp-ink-2); font-size:13px; font-weight:600;
 }
-
-.portal-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  text-decoration: none;
-  color: var(--mcp-ink);
-  min-width: 0;
+.portal-brand { justify-self:start; }
+.portal-nav,.portal-actions,.portal-header a,.portal-actions .action {
+  display:flex; align-items:center; justify-content:center; gap:6px; white-space:nowrap;
 }
-
-.portal-brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--mcp-primary);
-  color: var(--mcp-primary-ink);
-  flex-shrink: 0;
-}
-
-.portal-brand-text {
-  font-size: 14.5px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-  white-space: nowrap;
-}
-
-.portal-live-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--mcp-pill-live-ink);
-  background: var(--mcp-pill-live-bg);
-  border: 1px solid var(--mcp-pill-live-border);
-  white-space: nowrap;
-}
-
-.portal-live-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
-}
-
 .portal-nav {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  padding:4px; border-radius:50px; gap:3px; background:var(--mcp-surface-subtle);
+  border:1px solid var(--mcp-border);
 }
-
-.portal-nav-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--mcp-muted);
-  text-decoration: none;
-  transition: background-color 0.16s ease, color 0.16s ease;
-  white-space: nowrap;
+.portal-nav a { border-radius:32px; padding:8px 15px; line-height:1.5; }
+.portal-actions { justify-self:end; color:var(--mcp-ink-2); }
+.portal-actions a { padding:8px 10px; border-radius:32px; }
+.name span { max-width:100px; overflow:hidden; text-overflow:ellipsis; }
+.portal-actions .action {
+  color:inherit; width:38px; height:38px; border-radius:50%; border:1px solid var(--mcp-border);
 }
-
-.portal-nav-link:hover {
-  background: var(--mcp-hover-bg);
-  color: var(--mcp-ink);
+.portal-nav a:hover,.portal-actions :is(a,button):hover { background:var(--mcp-hover-bg); }
+.portal-nav a.active { color:var(--mcp-ink); background:var(--mcp-active-bg); box-shadow:0 1px 4px #0001; }
+@media (max-width:1140px) {
+  .portal-header-inner { grid-template-columns:auto 1fr auto; }
+  .portal-nav { justify-self:center; }
+  .name span { max-width:76px; }
 }
-
-.portal-nav-link--active {
-  background: var(--mcp-hover-bg);
-  color: var(--mcp-ink);
-  font-weight: 600;
+@media (max-width:940px) {
+  .portal-actions .name { display:none; }
+  .portal-actions a { padding-inline:6px; }
 }
-
-.portal-divider {
-  width: 1px;
-  height: 16px;
-  margin: 0 4px;
-  background: var(--mcp-border);
+@media (max-width:760px) {
+  .portal-header-inner { grid-template-columns:1fr auto; padding:12px 0 10px; gap:11px; }
+  .portal-nav { grid-column:1 / -1; grid-row:2; width:100%; padding:3px; }
+  .portal-nav a { flex:1; padding:7px 4px; }
+  .portal-actions .action { width:35px; height:35px; }
 }
-
-.portal-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  border: 0;
-  background: transparent;
-  color: var(--mcp-muted);
-  cursor: pointer;
-  transition: background-color 0.16s ease, color 0.16s ease;
-}
-
-.portal-icon-btn:hover {
-  background: var(--mcp-hover-bg);
-  color: var(--mcp-ink);
-}
-
-@media (max-width: 640px) {
-  .portal-live-pill,
-  .portal-nav-link--guide,
-  .portal-admin-label {
-    display: none;
-  }
-  .portal-brand-text {
-    font-size: 14px;
-  }
-  .portal-nav {
-    gap: 2px;
-  }
-  .portal-nav-link {
-    padding: 5px 8px;
-    font-size: 12.5px;
-  }
-  .portal-divider {
-    margin: 0 2px;
-  }
+@media (max-width:380px) {
+  .workspace span { display:none; }
+  .portal-actions .workspace { width:35px; height:35px; }
 }
 </style>

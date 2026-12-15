@@ -25,6 +25,9 @@ from pydantic import BaseModel, Field
 
 from monid_reader import (
     PROCESSING,
+    budget_exhausted_reason,
+    final_receipt,
+    sponsored_member,
     RUN_ID,
     UNIT_MICRO_USD,
     _key as monid_api_key,
@@ -106,7 +109,7 @@ def _verify_fixed_one_cent_offer(key: str, endpoint: str, deadline: float) -> bo
     now = time.monotonic()
     with _price_lock:
         cached_at = _price_cache.get(endpoint)
-        if cached_at is not None and now - cached_at < 600:
+        if not sponsored_member() and cached_at is not None and now - cached_at < 600:
             return True
     code, offer = monid_http_request(key, "/v1/inspect", {"provider": PROVIDER, "endpoint": endpoint}, deadline)
     price = offer.get("price") if isinstance(offer, dict) else None
@@ -147,7 +150,7 @@ def run_tikhub(
 
     call_id = service.reserve_api_call(kind, endpoint, run_id=run_id, cents=1)
     if not call_id:
-        return {"ok": False, "reason": "本轮或今日/本月采集额度已达上限，已跳过付费请求"}
+        return {"ok": False, "reason": budget_exhausted_reason()}
 
     remote_id = ""
     try:
@@ -169,6 +172,9 @@ def run_tikhub(
         service.update_api_call(call_id, status="unknown", remote_run_id=remote_id)
         return {"ok": False, "reason": "上游请求超时或中断，请稍后重试"}
 
+    if sponsored_member() and not final_receipt(data, remote_id):
+        service.update_api_call(call_id, status="unknown", remote_run_id=remote_id)
+        return {"ok": False, "reason": "未收到匹配的最终回执，费用待核对。"}
     state = str(data.get("status") or "")
     cost = _micro_usd(data.get("cost"))
     provider_resp = data.get("providerResponse") if isinstance(data.get("providerResponse"), dict) else {}
@@ -177,13 +183,15 @@ def run_tikhub(
         service.update_api_call(
             call_id,
             status="failed",
-            cost_micro_usd=cost if cost is not None else (0 if state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"} else None),
+            cost_micro_usd=cost if sponsored_member() or cost is not None else (
+                0 if state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"} else None
+            ),
             remote_run_id=remote_id,
         )
         return {"ok": False, "reason": f"上游未返回有效数据（状态 {state or code}）"}
 
     actual_cost = cost if cost is not None else UNIT_MICRO_USD
-    service.update_api_call(call_id, status="completed", cost_micro_usd=actual_cost, remote_run_id=remote_id)
+    service.update_api_call(call_id, status="completed", cost_micro_usd=cost if sponsored_member() else actual_cost, remote_run_id=remote_id)
     output = data.get("output") if isinstance(data.get("output"), dict) else {}
     return {
         "ok": True,
@@ -924,6 +932,7 @@ def channels_status():
     managed_by_deploy = system_monid_managed()
     return {
         "configured": monid_configured(),
+        "sponsored_quota": spend.get("sponsored_quota"),
         "can_configure_member_key": not managed_by_deploy,
         "has_member_key": member_monid_key_path().is_file(),
         "total_videos": archive["total"],

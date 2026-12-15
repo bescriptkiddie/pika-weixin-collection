@@ -6,10 +6,32 @@ import os
 import sqlite3
 
 from fastapi import HTTPException, Query, Request
-from audit import query_page
+from audit import query_page, read_sponsored_quota
 from identity import app, current_user, database, list_accounts
 
 AUDITS = Path(os.environ.get("WX_AUDITS_ROOT", "/var/lib/wxcollect-audit"))
+
+
+@app.get("/api/site/member-quotas")
+def member_quotas(request: Request):
+    # Read only the four counters. Never wake every worker or open private workspaces.
+    with database() as conn:
+        current_user(conn, request, admin=True)
+        members = conn.execute("""
+            SELECT u.username, COALESCE(a.limit_cents, 0)
+            FROM users u LEFT JOIN member_allowances a USING(username) WHERE u.role='member'
+        """).fetchall()
+    quotas = {}
+    for name, cents in members:
+        snapshot = read_sponsored_quota(AUDITS, name)
+        limit = cents * 10_000
+        used = snapshot["used_micro_usd"] if snapshot else 0
+        pending = snapshot["pending_micro_usd"] if snapshot else 0
+        quotas[name] = {
+            "limit_micro_usd": limit, "used_micro_usd": used, "pending_micro_usd": pending,
+            "remaining_micro_usd": max(0, limit - used - pending), "usage_synced": snapshot is not None,
+        }
+    return {"quotas": quotas}
 
 
 def authorized_accounts(request, account):

@@ -20,6 +20,7 @@ const pinia = createPinia()
 // 这样刷新页面后已读状态、收藏、主题偏好等数据不会丢失
 pinia.use(piniaPluginPersistedstate)
 
+if (isHosted) document.documentElement.setAttribute('data-b612', '')
 const app = createApp(App)
 app.use(pinia)   // 注册状态管理
 app.use(router)  // 注册路由

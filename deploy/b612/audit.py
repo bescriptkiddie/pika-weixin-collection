@@ -3,6 +3,8 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import tempfile
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -13,6 +15,49 @@ from uuid import uuid4
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+QUOTA_SNAPSHOT = "sponsored-quota.json"
+QUOTA_FIELDS = ("limit_micro_usd", "used_micro_usd", "pending_micro_usd", "remaining_micro_usd")
+
+
+def publish_sponsored_quota(owner, quota):
+    """An accounting summary for the read-only dashboard. Never used for admission."""
+    path = Path(os.environ["WXCOLLECT_AUDIT_DB"]).with_name(QUOTA_SNAPSHOT)
+    if path.parent.name != owner:
+        raise ValueError("quota owner mismatch")
+    payload = {"owner": owner, "quota": {field: quota[field] for field in QUOTA_FIELDS}}
+    fd, tmp = tempfile.mkstemp(prefix=".quota-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o640)  # audit directory inherits wxidentity group
+            json.dump(payload, stream)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def read_sponsored_quota(audits, owner):
+    """Do not follow member-written links or consume arbitrary files in the identity service."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", owner):
+        return None
+    try:
+        fd = os.open(audits / owner / QUOTA_SNAPSHOT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            payload = json.loads(stream.read(2049))
+        if not isinstance(payload, dict) or payload.get("owner") != owner:
+            return None
+        quota = payload.get("quota")
+        if not isinstance(quota, dict) or any(type(quota.get(f)) is not int or not 0 <= quota[f] <= 2**63 - 1 for f in QUOTA_FIELDS):
+            return None
+        limit, used, pending, remaining = (quota[f] for f in QUOTA_FIELDS)
+        if remaining != max(0, limit - used - pending):
+            return None
+        return {field: quota[field] for field in QUOTA_FIELDS}
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def has_body(value):

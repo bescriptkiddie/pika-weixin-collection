@@ -19,6 +19,10 @@ Environment=PATH=/opt/wxcollect/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=/var/lib/wxcollect
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=WXCOLLECT_ACCOUNT=%i
+# A single site payer, with an independent lifetime ledger for every member.
+# Do not copy credentials into HOME, the web app, or a client configuration.
+LoadCredential=sponsored-monid:/etc/wxcollect/monid/api-key
+Environment=WXCOLLECT_SPONSORED_MEMBER=1
 Environment=WXCOLLECT_AUDIT_DB=/var/lib/wxcollect-audit/%i/monitor.sqlite3
 ExecStart=/opt/wxcollect/venv/bin/uvicorn server:app --fd 3 --no-access-log
 Restart=on-failure

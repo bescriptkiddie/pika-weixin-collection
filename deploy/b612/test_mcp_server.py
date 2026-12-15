@@ -163,8 +163,25 @@ class McpServerTest(unittest.TestCase):
                 "search_xhs_notes",
                 "get_xhs_note_detail",
                 "get_xhs_hot_trends",
+                "search_social_topics",
+                "get_youtube_benchmark",
+                "read_social_comments",
             ],
         )
+
+    def test_social_tools_dispatch_and_validate(self):
+        with patch.object(mcp_server.social_topics.monid, "_request") as net:
+            invalid = self.rpc("tools/call", {"name": "search_social_topics",
+                               "arguments": {"query": "AI", "cost": 5}}).json()
+            self.assertEqual(invalid["error"]["code"], -32602)
+            net.assert_not_called()
+        with patch.object(mcp_server.social_topics, "_collect", return_value=([], False)):
+            for name, args in (("search_social_topics", {"query": "AI"}),
+                               ("get_youtube_benchmark", {"channel": "@demo"}),
+                               ("read_social_comments", {"platform": "youtube", "url": "https://youtu.be/abcdefghijk"})):
+                result = self.rpc("tools/call", {"name": name, "arguments": args}).json()["result"]
+                self.assertFalse(result["isError"])
+                self.assertTrue(result["structuredContent"]["ok"])
 
     def test_external_source_tools_register_and_collect(self):
         """外部信源三件套：空工作区列举、按链接登记、重复链接更新而非新增。"""

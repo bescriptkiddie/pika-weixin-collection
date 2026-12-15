@@ -25,6 +25,7 @@ import { checkSession, isHosted, isMember, memberPage, safeReturnPath, viewer } 
 // 仅托管环境（b612）存在的页面，本地模式下重定向到设置页。
 const hostedOnlyPaths = [
   '/login',
+  '/weekly',
   '/account',
   '/mcp',
   '/collect/link',
@@ -37,6 +38,7 @@ const router = createRouter({
   routes: [
     // ── 系统 ──────────────────────────────────────────────────────────────
     { path: '/login', component: () => import('@/views/SiteLogin.vue') },
+    { path: '/weekly', name: 'xhs-weekly', component: () => import('@/views/XhsWeekly.vue') },
     { path: '/account', component: () => import('@/views/SiteAccount.vue') },
     { path: '/mcp', component: () => import('@/views/SiteMcp.vue') },
     { path: '/settings', name: 'config', component: ConfigView },
@@ -73,11 +75,17 @@ const router = createRouter({
 
 router.beforeEach(async to => {
   if (!isHosted) return hostedOnlyPaths.includes(to.path) ? '/settings' : true
+  if (to.name === 'xhs-weekly') return true
   if (!viewer.value) await checkSession()
   if (!viewer.value && to.path !== '/login') return { path: '/login', query: { next: to.fullPath } }
   if (viewer.value && to.path === '/login') return safeReturnPath(to.query.next)
   if (isMember.value && !memberPage(to.path)) return '/mcp'
   return true
+})
+
+const siteTitle = document.title
+router.afterEach(to => {
+  document.title = to.name === 'xhs-weekly' ? '小红书爆款周报 · B612' : siteTitle
 })
 
 export default router

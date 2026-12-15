@@ -1,10 +1,12 @@
-const CACHE_NAME = 'pika-weixin-collection-v1'
+const CACHE_NAME = 'pika-weixin-collection-b612-v4'
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',
-  '/apple-touch-icon.png',
-  '/pwa-192.png',
-  '/pwa-512.png',
+  '/b612-planet.svg',
+  '/b612-favicon.png',
+  '/apple-touch-icon.png?v=b612',
+  '/pwa-192.png?v=b612',
+  '/pwa-512.png?v=b612',
 ]
 
 self.addEventListener('install', (event) => {

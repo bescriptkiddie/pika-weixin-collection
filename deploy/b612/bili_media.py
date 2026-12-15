@@ -7,7 +7,7 @@ Bilibili cookies or bypassing anti-bot controls.
 Guardrails:
 - Strictly allows ONLY whitelisted fixed `PER_CALL` endpoints (`<= $0.001` / call).
 - Explicitly blocks `PER_RESULT` endpoints (such as `everyinfra:/bilibili/user_posts`).
-- Multi-tenant isolation via `monid_reader._key()` (external members never touch admin key).
+- Multi-tenant isolation via `monid_reader._key()` (sponsored workers only receive their service credential).
 - Durable SQLite reservation in `api_calls` via `public_collection.store().reserve_api_call()`.
 """
 from __future__ import annotations
@@ -20,6 +20,9 @@ from typing import Any
 
 from monid_reader import (
     PROCESSING,
+    budget_exhausted_reason,
+    final_receipt,
+    sponsored_member,
     RUN_ID,
     _key as monid_api_key,
     _poll_status,
@@ -65,7 +68,7 @@ def _inspect_bili_offer(key: str, provider: str, endpoint: str, deadline: float)
     now = time.monotonic()
     with _bili_offer_lock:
         cached = _bili_offer_cache.get(pair)
-        if cached is not None and now - float(cached["cached_at"]) < 600.0:
+        if not sponsored_member() and cached is not None and now - float(cached["cached_at"]) < 600.0:
             return cached
 
     code, offer = monid_http_request(
@@ -128,7 +131,7 @@ def run_monid_bili(
     unit_micro = int(offer["unit_micro_usd"])
     call_id = svc.reserve_api_call(kind, f"{provider}:{endpoint}", micro_usd=unit_micro)
     if not call_id:
-        return {"ok": False, "budget_exhausted": True, "reason": "今日或本月采集额度已达上限"}
+        return {"ok": False, "budget_exhausted": True, "reason": budget_exhausted_reason()}
 
     input_mode = str(offer["input_mode"])
     remote_id = ""
@@ -151,6 +154,9 @@ def run_monid_bili(
         svc.update_api_call(call_id, status="unknown", remote_run_id=remote_id)
         return {"ok": False, "reason": "B站上游请求超时或中断"}
 
+    if sponsored_member() and not final_receipt(data, remote_id):
+        svc.update_api_call(call_id, status="unknown", remote_run_id=remote_id)
+        return {"ok": False, "reason": "未收到匹配的最终回执，费用待核对。"}
     state = str(data.get("status") or "")
     cost = _ceil_micro_usd(data.get("cost"))
     if cost is not None and cost > MAX_CALL_MICRO_USD:
@@ -163,13 +169,15 @@ def run_monid_bili(
         svc.update_api_call(
             call_id,
             status="failed",
-            cost_micro_usd=cost if cost is not None else (0 if state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"} else None),
+            cost_micro_usd=cost if sponsored_member() or cost is not None else (
+                0 if state in {"FAILED", "ERROR", "CANCELLED", "CANCELED"} else None
+            ),
             remote_run_id=remote_id,
         )
         return {"ok": False, "reason": f"B站上游未返回有效数据（{state or code}）"}
 
     actual_cost = cost if cost is not None else unit_micro
-    svc.update_api_call(call_id, status="completed", cost_micro_usd=actual_cost, remote_run_id=remote_id)
+    svc.update_api_call(call_id, status="completed", cost_micro_usd=cost if sponsored_member() else actual_cost, remote_run_id=remote_id)
     return {
         "ok": True,
         "output": data.get("output"),

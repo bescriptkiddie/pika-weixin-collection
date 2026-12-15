@@ -20,8 +20,8 @@ export const FEED_THEMES: { id: FeedThemeId; label: string; hint?: string }[] = 
   },
   {
     id: 'cream-mesh',
-    label: '奶白·磨砂网格',
-    hint: '浅粉顶区 + 中下青蓝/淡紫/暖杏色团，高模糊低填充玻璃',
+    label: import.meta.env.MODE === 'b612' ? 'B612 默认' : '奶白·磨砂网格',
+    hint: import.meta.env.MODE === 'b612' ? '简洁的黑白界面，支持深浅色切换' : '浅粉顶区 + 中下青蓝/淡紫/暖杏色团，高模糊低填充玻璃',
   },
   { id: 'ocean', label: '清蓝网格', hint: '蓝青系 mesh + 玻璃' },
 ]
