@@ -122,6 +122,75 @@ class FreeTopics(unittest.TestCase):
         self.assertEqual(out["groups"]["at_least_7_min"]["median_views"], 22)
         self.assertIsNone(out["groups"]["under_7_min"]["median_views"])
 
+    def test_research_validates_all_inputs_before_search(self):
+        for extra in ({"channel": "bad"}, {"channel": None}, {"channel": "@wxc_secret"},
+                      {"query": "x@company.com"}, {"audience": "private"}, {"platform": "youtube"},
+                      {"days": 1}, {"limit": 50}):
+            with self.assertRaises(st.InvalidInput):
+                st.run("research_social_topics", {"query": "AI", **extra})
+        self.request.assert_not_called()
+
+    def test_research_grounding_and_cache_isolation(self):
+        today = dt.datetime.now(st.TZ).date().isoformat()
+        rows = [{"title": title, "url": URL[:-1] + str(i), "comments": n, "published_date": date}
+                for i, (title, n, date) in enumerate([
+                    ("paid ads", 1000, today), ("AI tips", 2, today), ("AI", 21, today),
+                    ("AI past", 2000, "2000-01-01"), ("AI undated", 5000, None)])]
+        comments = [{"id": "C01", "text": "question?"}]
+        def collect(platform, op, body, date, *, deadline):
+            if op == "search":
+                return rows, True
+            if op == "channel-videos":
+                self.assertEqual(body["channel"], "@demo")
+                return [{"duration_seconds": 420, "views": n} for n in (10, 100, 30)], False
+            self.assertEqual(body["post" if platform == "reddit" else "video"], rows[2]["url"])
+            return comments, False
+        with patch.object(st, "_collect", side_effect=collect) as call:
+            out = st.run("research_social_topics", {"query": "AI", "channel": "@demo"})
+        self.assertEqual(call.call_count, 7)
+        self.assertEqual(len({c.kwargs["deadline"] for c in call.call_args_list}), 1)
+        self.assertEqual(call.call_args_list[3].args[1], "channel-videos")
+        self.assertFalse(out["partial"])
+        self.assertEqual(out["recent_count"], 9)
+        self.assertEqual(out["title_matches"], ["Y02", "Y03", "T02", "T03", "R02", "R03"])
+        self.assertEqual(out["comment_count"], 3)
+        self.assertEqual(out["benchmark"]["groups"]["at_least_7_min"]["median_views"], 30)
+        for platform, bucket in out["platforms"].items():
+            ref = platform[0].upper() + "03"
+            self.assertEqual(bucket["discussion"]["source"], ref)
+            self.assertEqual(bucket["discussion"]["comments"][0]["id"], ref + "-C01")
+            self.assertNotIn("ref", bucket["older"][0])
+            self.assertNotIn("ref", bucket["unknown_date"][0])
+        self.assertTrue(all("ref" not in row for row in rows))
+        self.assertEqual(comments[0]["id"], "C01")
+
+    def test_research_stops_on_uncertain_receipt_preserving_sources(self):
+        date = dt.datetime.now(st.TZ).date().isoformat()
+        row = {"title": "AI", "url": URL, "comments": 1, "published_date": date}
+        with patch.object(st, "_collect", side_effect=[([row], False), st.Stop("限流")]) as call:
+            out = st.run("research_social_topics", {"query": "AI", "channel": "@demo"})
+        self.assertEqual(call.call_count, 2)
+        self.assertTrue(out["stopped"] and out["partial"] and out["ok"])
+        self.assertEqual(out["title_matches"], ["Y01"])
+        self.assertEqual(out["comment_count"], 0)
+        self.assertNotIn("benchmark", out)
+        self.assertIn("限流", out["gaps"][0])
+
+    def test_research_does_not_expand_unrelated_or_empty_results(self):
+        self.output["videos"] = [{"id": VIDEO, "title": "Paid ads", "url": URL, "comments": 1,
+                                  "postedAt": dt.datetime.now(st.TZ).isoformat()}]
+        out = st.run("research_social_topics", {"query": "AI"})
+        self.assertEqual(out["title_matches"], [])
+        self.assertIn("不能据此推荐", out["summary"])
+        self.assertEqual(self.request.call_count, 6)
+
+    def test_research_stops_before_submit_when_budget_expires(self):
+        with patch.object(st.time, "monotonic", return_value=100):
+            with self.assertRaises(st.Stop):
+                st._fetch("demo", "/free/youtube/search", {"query": "AI"}, 100)
+        self.assertEqual(self.request.call_count, 1)
+        self.assertEqual(self.request.call_args.args[1], "/v1/inspect")
+
     def test_rate_limit_or_timeout_no_retry(self):
         self.request.side_effect = [(429, {})]
         self.assertFalse(self.search(platform="all")["ok"])

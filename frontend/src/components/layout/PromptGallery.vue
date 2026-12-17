@@ -2,10 +2,10 @@
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, RotateCcw } from 'lucide-vue-next'
 import { useTimeoutFn } from '@vueuse/core'
-import { filters, promptCards, type PromptCategory, type PromptTask } from '@/site/promptCards'
+import { filters, promptCards, type PromptCategory, type PromptTask, type TopicReport } from '@/site/promptCards'
 import PromptCover from './PromptCover.vue'
 
-defineProps<{ connectedPage?: boolean }>()
+const props = defineProps<{ connectedPage?: boolean }>()
 defineEmits<{ connect: [] }>()
 const filter = ref<PromptCategory>('all')
 const tasks = computed(() => promptCards.filter(t => filter.value === 'all' || t.category === filter.value))
@@ -15,14 +15,77 @@ const drafts = reactive(Object.fromEntries(promptCards.map(t => [t.id, {
   fields: t.fields.map(f => f.initial || ''), custom: undefined as string | undefined,
 }])))
 const draft = computed(() => drafts[current.value.id]!)
-const missing = computed(() => draft.value.fields.some(value => !value.trim()))
-const generated = computed(() => current.value.instruction(draft.value.fields.map((value, i) =>
-  value.trim() || '【请填写' + current.value.fields[i]!.label + '】')))
+const missing = computed(() => current.value.fields.some((field, i) => !field.optional && !draft.value.fields[i]?.trim()))
+const invalid = computed(() => {
+  if (draft.value.custom !== undefined) return ''
+  for (const [i, field] of current.value.fields.entries()) {
+    const value = draft.value.fields[i]?.trim()
+    const error = value && field.validate?.(value)
+    if (error) return error
+  }
+  return ''
+})
+const researching = ref(false)
+const researchError = ref('')
+const report = shallowRef<TopicReport>()
+const selection = ref<string[]>([])
+const isResearch = computed(() => current.value.id === 'global-research')
+const visibleReport = computed(() => isResearch.value ? report.value : undefined)
+
+const canResearch = computed(() => props.connectedPage && isResearch.value &&
+  !report.value && draft.value.custom === undefined)
+const selectedReport = computed(() => visibleReport.value && {
+  ...visibleReport.value, title_matches: selection.value,
+})
+const emptySelection = computed(() => !!visibleReport.value && !selection.value.length)
+const copyLabel = computed(() => {
+  if (draft.value.custom !== undefined) return '复制自定义指令'
+  if (visibleReport.value) return '复制素材与指令'
+  return isResearch.value ? '复制选题指令' : '复制采集指令'
+})
+
+async function research() {
+  if (!canResearch.value || invalid.value || missing.value || researching.value) return
+  const [query, , channel] = draft.value.fields.map(value => value.trim())
+  researching.value = true
+  researchError.value = ''
+  failed.value = false
+  last.value = ''
+  try {
+    const response = await fetch('/api/social-topics/research', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, ...(channel ? { channel } : {}) }),
+      signal: AbortSignal.timeout(110_000),
+    })
+    if (!response.ok) throw new Error()
+    const data: TopicReport = await response.json()
+    if (data.query !== query || !Array.isArray(data.gaps) || !Array.isArray(data.title_matches)) throw new Error()
+    if (!data.ok) researchError.value = data.gaps[0] || '本次没有查到可用素材。'
+    else {
+      selection.value = [...data.title_matches]
+      report.value = data
+    }
+  } catch {
+    researchError.value = '暂时无法核实本次结果，未自动重试。请稍后再查。'
+  } finally {
+    researching.value = false
+  }
+}
+
+const generated = computed(() => {
+  const fields = draft.value.fields.map((value, i) => {
+    const field = current.value.fields[i]!
+    return value.trim() || (field.optional ? '' : '【请填写' + field.label + '】')
+  })
+  return current.value.instruction(fields, selectedReport.value)
+})
 const instruction = computed({
   get: () => draft.value.custom ?? generated.value,
   set: (text: string) => { draft.value.custom = text },
 })
-const ready = computed(() => !!instruction.value.trim() && !instruction.value.includes('【请填写'))
+const ready = computed(() => !(isResearch.value && researching.value) && !invalid.value &&
+  (draft.value.custom === undefined ? !missing.value && !emptySelection.value :
+    !!instruction.value.trim() && !instruction.value.includes('【请填写')))
 const editor = ref<HTMLTextAreaElement>()
 const details = ref<HTMLDetailsElement>()
 const failed = ref(false)
@@ -42,6 +105,10 @@ function selectFilter(id: PromptCategory) {
   if (!tasks.value.includes(current.value)) choose(tasks.value[0])
 }
 function updateField(index: number, value: string) {
+  if (isResearch.value && index !== 1) {
+    report.value = undefined
+    researchError.value = ''
+  }
   draft.value.fields[index] = value
   failed.value = false
 }
@@ -67,8 +134,8 @@ async function copyText() {
   <section class="gallery" :class="{ embedded: connectedPage }" aria-labelledby="gallery-title">
     <div class="heading">
       <div>
-        <h2 id="gallery-title">你想采集什么？</h2>
-        <p>选好任务后，把指令发给你的 AI。内容采集 MCP 找素材，AI 帮你整理和分析。</p>
+        <h2 id="gallery-title">你想用素材做什么？</h2>
+        <p>选一个任务，填好信息，把指令发给 AI。填写和复制不会发起采集。</p>
       </div>
       <div class="filters" role="group" aria-label="按平台筛选">
         <button v-for="option in filters" :key="option.id" :aria-pressed="filter === option.id"
@@ -98,33 +165,45 @@ async function copyText() {
           <span class="cost">{{ current.cost }}</span>
         </div>
         <p v-if="current.goal" class="goal">{{ current.goal }}</p>
-        <div class="form-row">
+        <div class="form-row" :class="{ research: isResearch }">
           <label v-for="(field, i) in current.fields" :key="current.id + i">
             {{ field.label }}
-            <input :value="draft.fields[i]" type="text" :disabled="draft.custom !== undefined" :placeholder="field.placeholder" autocomplete="off"
+            <input :value="draft.fields[i]" type="text" :disabled="draft.custom !== undefined || (isResearch && researching && i !== 1)" :placeholder="field.placeholder" autocomplete="off"
               spellcheck="false" @input="updateField(i, ($event.target as HTMLInputElement).value)" />
           </label>
-          <button class="copy" :disabled="!ready" @click="copyText">
-            <component :is="success ? Check : Copy" :size="16" />{{ success ? '已复制' : '复制采集指令' }}
+          <button v-if="canResearch"
+            class="copy fetch" :disabled="!ready" :aria-busy="researching" @click="research">
+            {{ researching ? '采集中，请稍候…' : '查看本周素材' }}
+          </button>
+          <button class="copy" :class="{ alternate: canResearch }" :disabled="!ready" @click="copyText">
+            <component :is="success ? Check : Copy" :size="16" />{{ success ? '已复制' : copyLabel }}
           </button>
         </div>
+        <p v-if="isResearch && researchError" class="notice" role="alert">{{ researchError }}</p>
+        <p v-if="canResearch" class="notice" role="status">
+          {{ researching ? '正在查三个平台，最多等待约 90 秒。已有的结果会保留。' : '查看素材只发送搜索词和可选频道。也可以直接复制指令，让已接入的 AI 代查。' }}
+        </p>
         <details ref="details">
           <summary><ChevronDown :size="14" />{{ draft.custom === undefined ? '查看和编辑指令' : '编辑自定义指令或恢复自动生成' }}</summary>
-          <textarea ref="editor" v-model="instruction" aria-label="可编辑的采集指令" spellcheck="false" />
+          <textarea ref="editor" v-model="instruction" :disabled="isResearch && researching" aria-label="可编辑的采集指令" spellcheck="false" />
           <button v-if="draft.custom !== undefined" class="reset" @click="draft.custom = undefined">
             <RotateCcw :size="13" />恢复自动生成，重新填写上方内容
           </button>
         </details>
         <div class="usage">
           <span role="status">
-            <template v-if="failed">未能自动复制，请手动复制上方选中的指令。</template>
-            <template v-else-if="success">已复制。请粘贴到已接入本站的 AI 对话框并发送。</template>
-            <template v-else-if="missing && !ready">填好上面的内容后，就能复制指令。</template>
+            <template v-if="invalid">{{ invalid }}</template>
+            <template v-else-if="failed">未能自动复制，请手动复制上方选中的指令。</template>
+            <template v-else-if="success">{{ visibleReport ? '已复制。粘贴给 AI 即可分析这批素材。' : '已复制。请粘贴到已接入本站的 AI 对话框并发送。' }}</template>
+            <template v-else-if="missing && !ready">请先填写必填项，再复制指令。</template>
+            <template v-else-if="visibleReport && draft.custom !== undefined">自定义指令已锁定素材，恢复自动生成后可以重新选择。</template>
+            <template v-else-if="emptySelection">请勾选素材或更换搜索词。</template>
+            <template v-else-if="visibleReport">已选 {{ selection.length }} 条。改受众可复用素材，复制后发给 AI 即可。</template>
             <template v-else>把指令发给已接入本站的 WorkBuddy、Cursor 或 Claude Code。</template>
           </span>
           <button v-if="!connectedPage" @click="$emit('connect')">登录接入 MCP <ArrowUpRight :size="14" /></button>
         </div>
-        <PromptCover :task="current" />
+        <PromptCover v-model:selection="selection" :task="current" :report="visibleReport" :locked="draft.custom !== undefined" />
       </article>
     </div>
   </section>
@@ -169,6 +248,7 @@ h3 { font-size:clamp(20px,1.65vw,25px); line-height:1.45; letter-spacing:-.025em
 .cost { color:var(--mcp-muted); font-size:12px; }
 .goal { margin:7px 0 15px; font-size:14px; line-height:1.7; color:var(--mcp-ink-2); }
 .form-row { align-items:flex-end; gap:12px; margin-top:20px; }
+.form-row.research { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
 .form-row label { min-width:0; flex:1; font-size:13px; color:var(--mcp-ink-2); font-weight:550; }
 input,textarea { display:block; padding:12px 14px; font-size:16px; width:100%; border-radius:11px; border:1px solid var(--mcp-border-strong);
  background:var(--mcp-bg); color:var(--mcp-ink); font-weight:400; }
@@ -176,6 +256,9 @@ input { margin-top:7px; height:47px; }
 input:disabled { opacity:.58; cursor:not-allowed; }
 input:focus,textarea:focus,select:focus-visible { outline:2px solid var(--mcp-accent); outline-offset:2px; }
 .copy { height:47px; min-width:149px; padding:0 18px; border-radius:11px; justify-content:center; background:var(--mcp-primary); color:var(--mcp-primary-ink); font-size:14px; font-weight:650; }
+.copy.alternate { grid-column:1/-1; border:1px solid var(--mcp-border-strong); background:transparent; color:var(--mcp-ink); height:40px; }
+.notice { margin-top:10px; font-size:13px; color:var(--mcp-ink-2); line-height:1.65; }
+.notice[role=alert] { color:var(--mcp-accent); }
 .copy:hover:enabled { transform:translateY(-1px); box-shadow:0 3px 18px var(--mcp-focus-ring); }
 details { margin:9px 0 1px; font-size:13px; }
 summary { cursor:pointer; width:fit-content; color:var(--mcp-ink-2); min-height:32px; gap:5px; list-style:none; }
@@ -214,6 +297,7 @@ textarea { height:9em; resize:vertical; line-height:1.65; margin:6px 0 10px; ove
   article { padding:17px; }
 }
 @container (max-width:540px) {
+  .form-row.research { grid-template-columns:1fr; }
   .form-row { flex-direction:column; align-items:stretch; }
   .form-row label { flex:none; }
   .usage { margin-bottom:16px; }

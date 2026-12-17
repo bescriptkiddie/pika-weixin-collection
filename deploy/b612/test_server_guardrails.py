@@ -6,6 +6,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 import api as backend_api
 import server
 
@@ -36,6 +38,24 @@ class ServerGuardrailTests(unittest.TestCase):
         )
         for path in blocked:
             self.assertIsNone(server.MEMBER_API.fullmatch(path), path)
+
+    def test_member_research_is_free_only_and_uses_the_mcp_contract(self):
+        url = "/api/social-topics/research"
+        with patch.dict(os.environ, WXCOLLECT_ACCOUNT="member_demo"), \
+                patch.object(server.social_topics, "_collect", return_value=([], True)) as collect:
+            client = TestClient(server.app)
+            self.assertEqual(client.post(url + "/run", json={}).status_code, 403)
+            for extra in ({"audience": "private"}, {"endpoint": "/paid"}, {"channel": "wrong"},
+                          {"query": "wxc_secret"}, {"limit": 2}):
+                self.assertEqual(client.post(url, json={"query": "AI", **extra}).status_code, 400)
+            collect.assert_not_called()
+            response = client.post(url, json={"query": "AI", "channel": "@demo"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(collect.call_count, 4)
+            self.assertEqual(response.json()["days"], 7)
+            self.assertEqual(response.json()["title_matches"], [])
+            self.assertEqual(response.json()["benchmark"]["channel"], "@demo")
 
     def test_qr_slot_lock_blocks_concurrent_chrome_sessions(self):
         with tempfile.TemporaryDirectory() as tmp:

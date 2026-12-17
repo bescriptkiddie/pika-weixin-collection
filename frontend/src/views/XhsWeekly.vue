@@ -131,7 +131,8 @@ async function showNote(id: string, key?: Metric) {
 async function copyPick() {
   const p = active.value
   const g = globalPick.value
-  const lines = isGlobal.value ? [g.title, g.hook, g.demo, g.feedback] : p ? [p.note.keyword, p.hook, p.action] : []
+  const lines = isGlobal.value ? [g.title, g.hook, g.demo, g.feedback,
+    '参考原文（2026-12-15 样刊）\n' + g.links.map(link => link.label + ' ' + link.url).join('\n')] : p ? [p.note.keyword, p.hook, p.action] : []
   if (!lines.length) return
   try {
     await navigator.clipboard.writeText(lines.join('\n\n'))
@@ -233,7 +234,10 @@ onUnmounted(() => {
             <div class="tag"><Sparkles :size="15" /> 本期试拍方向</div>
             <h2>{{ sample.title }}</h2>
             <p>{{ sample.intro }}</p>
-            <button class="jump" @click="jump('global-picks')">看 3 张试拍卡 <ArrowDown :size="14" /></button>
+            <div class="sample-actions">
+              <button class="jump" @click="jump('global-picks')">看 3 张试拍卡 <ArrowDown :size="14" /></button>
+              <router-link class="jump" to="/mcp#examples">用我的话题做选题 <ArrowUpRight :size="14" /></router-link>
+            </div>
           </div>
           <figure>
             <figcaption>12 月 9 日至 15 日 · 搜索结果中当周发布的内容</figcaption>
@@ -559,6 +563,7 @@ option { background:var(--mcp-surface); }
 .issue .field { background:var(--mcp-glass); border-color:var(--mcp-border); }
 .issue select { font-weight:550; min-height:36px; font-size:13px; }
 .lead { min-width:0; }
+.sample-actions { display:flex; flex-wrap:wrap; gap:6px 18px; }
 .lead h2 { font-size:clamp(23px,2.15vw,32px); letter-spacing:-.035em; margin:12px 0; }
 .lead p,.observations p,.script dd,.detail p { color:var(--mcp-ink-2); line-height:1.84; text-wrap:pretty; }
 .lead>p { font-size:15px; margin-bottom:28px; }

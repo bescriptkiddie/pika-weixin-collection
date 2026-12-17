@@ -166,6 +166,7 @@ class McpServerTest(unittest.TestCase):
                 "search_social_topics",
                 "get_youtube_benchmark",
                 "read_social_comments",
+                "research_social_topics",
             ],
         )
 
@@ -177,6 +178,7 @@ class McpServerTest(unittest.TestCase):
             net.assert_not_called()
         with patch.object(mcp_server.social_topics, "_collect", return_value=([], False)):
             for name, args in (("search_social_topics", {"query": "AI"}),
+                               ("research_social_topics", {"query": "AI", "channel": "@demo"}),
                                ("get_youtube_benchmark", {"channel": "@demo"}),
                                ("read_social_comments", {"platform": "youtube", "url": "https://youtu.be/abcdefghijk"})):
                 result = self.rpc("tools/call", {"name": name, "arguments": args}).json()["result"]

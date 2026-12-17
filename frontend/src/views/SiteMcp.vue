@@ -173,6 +173,7 @@ const capabilityGroups = [
     group: '海外选题',
     icon: Globe2,
     tools: [
+      { name: 'research_social_topics', desc: '一次搜三个平台，读近期相关评论，可选 YouTube 对标。AI 依据编号和原文给出试拍卡', badge: '免费' },
       { name: 'search_social_topics', desc: '拆赛道，搜 YouTube、TikTok 和 Reddit 近 7 或 30 天的内容，每个平台最多 10 条，历史和日期不明的单列', badge: '免费' },
       { name: 'get_youtube_benchmark', desc: '拆对标，用 YouTube 频道的 @用户名或 UC 开头的频道 ID 查看最多 10 条作品', badge: '免费' },
       { name: 'read_social_comments', desc: '读评论，指定 YouTube、TikTok 或 Reddit 并提供完整公开原链接，最多 20 条', badge: '免费' },
@@ -403,7 +404,7 @@ function revokeToken(item: McpTokenItem) {
 }
 
 onMounted(() => {
-  if (route.hash === '#examples') jumpTo(examples.value)
+  if (route.hash === '#examples') jumpTo(document.getElementById('task-gallery') ?? examples.value)
   void run(loadTokens)
   void refreshQuota()
 })
@@ -560,7 +561,7 @@ onMounted(() => {
             {{ copiedTarget === 'verify' ? '已复制' : '复制测试语句' }}
           </button>
         </div>
-        <PromptGallery connected-page />
+        <PromptGallery id="task-gallery" connected-page />
       </section>
 
       <section ref="tools" class="mcp-card tools">
@@ -823,7 +824,7 @@ pre {
   color:#c7ddfa;
 }
 .client-meta { justify-content:space-between; flex-wrap:wrap; font-size:12px; margin-top:12px; }
-.examples,.tools { scroll-margin-top:100px; }
+.examples,.tools,#task-gallery { scroll-margin-top:100px; }
 .examples { margin-top:42px; }
 .test {
   padding:21px 24px;
@@ -905,7 +906,7 @@ footer { padding:27px 0 39px; justify-content:space-between; font-size:13px; }
   .terminal-bar { padding:8px; }
   .terminal-bar span { font-size:11px; }
   .terminal-bar > svg { display:none; }
-  .examples,.tools { scroll-margin-top:122px; }
+  .examples,.tools,#task-gallery { scroll-margin-top:122px; }
   .examples { margin-top:30px; }
   .test { flex-direction:column; padding:18px 20px; align-items:flex-start; gap:13px; }
   .test p { font-size:13px; }

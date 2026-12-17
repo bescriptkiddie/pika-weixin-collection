@@ -16,6 +16,7 @@ import src.content_loop
 import api as backend_api
 from api import app
 import public_collection
+import social_topics
 from public_collection import router as public_collection_router
 from wechat_media import router as channels_router
 from xhs_media import router as xhs_router
@@ -40,6 +41,7 @@ MEMBER_API = re.compile(
     r"crawl(?:/(?:schedule|policy|status))?|cache/(?:preview|clear)|covers/refill(?:/preview)?|"
     r"articles/remove|logs|monitor/(?:activity|subscriptions)|"
     r"channels/(?:status|provider-key|videos(?:/[A-Za-z0-9_-]+)?|collect-creator|search|fetch-detail)|"
+    r"social-topics/research|"
     r"xhs/(?:status|notes(?:/[0-9a-fA-F]{24})?|collect-creator|search|fetch-detail|hot-trends)|"
     r"public-collection/(?:status|settings|schedule|articles(?:/[a-f0-9]+)?|"
     r"runs(?:/[a-f0-9-]+(?:/(?:reconcile|articles/[a-f0-9]+))?)?))"
@@ -101,6 +103,18 @@ async def worker_permissions(request: Request, call_next):
         if not (MEMBER_API.fullmatch(path) or path in ("/mcp", "/mcp/") or path.startswith("/data/")):
             return JSONResponse({"detail": "此功能仅对站点管理员开放。"}, 403)
     return await call_next(request)
+
+
+@app.post("/api/social-topics/research", include_in_schema=False)
+def research_topics(args: dict):
+    """Same workspace and free-only contract as MCP. Creative context stays in the browser."""
+    if set(args) - {"query", "channel"}:
+        raise HTTPException(400, "只接受公开搜索词和可选对标频道。")
+    try:
+        result = social_topics.run("research_social_topics", {**args, "days": 7, "limit": 10})
+    except social_topics.InvalidInput as exc:
+        raise HTTPException(400, str(exc)) from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 def read_data(directory: Path, filename: str, mime_type: str) -> Response:

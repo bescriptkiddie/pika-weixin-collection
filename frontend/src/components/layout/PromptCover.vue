@@ -1,12 +1,59 @@
 <script setup lang="ts">
 import { ArrowUpRight, Check, Sparkles } from 'lucide-vue-next'
-import type { PromptTask } from '@/site/promptCards'
+import { topicMatches, type PromptTask, type TopicReport } from '@/site/promptCards'
 
-defineProps<{ task: PromptTask }>()
+defineProps<{ task: PromptTask; report?: TopicReport; locked: boolean }>()
+const selection = defineModel<string[]>('selection', { required: true })
+const names: Record<string, string> = { youtube: 'YouTube', reddit: 'Reddit', tiktok: 'TikTok' }
 </script>
 
 <template>
-  <section class="result" aria-label="采集结果示例">
+  <section v-if="report" class="result live" aria-label="本次采集结果">
+    <header>
+      <b>{{ report.query }}</b>
+      <span>{{ report.gaps.length ? '部分完成' : '采集完成' }}</span>
+      <time>{{ report.since }} 至 {{ report.as_of }}</time>
+    </header>
+    <dl class="metrics" role="status">
+      <div><dt>近期结果</dt><dd>{{ report.recent_count }}</dd></div>
+      <div><dt>标题匹配</dt><dd>{{ report.title_matches.length }}</dd></div>
+      <div><dt>取得评论</dt><dd>{{ report.comment_count }}</dd></div>
+    </dl>
+    <div class="coverage">
+      <span v-for="(bucket, name) in report.platforms" :key="name">
+        {{ names[name] }} · {{ bucket.ok ? (bucket.recent?.length ?? 0) + ' 条' : '未获取' }}
+      </span>
+    </div>
+    <p v-for="gap in report.gaps" :key="gap">{{ gap }}</p>
+    <p v-if="!report.title_matches.length">没有标题含全部搜索词的近期内容。建议换一个更短的关键词，暂不推荐试拍。</p>
+    <p v-else>勾选要交给 AI 的原文，关联评论会一同复制。标题含全部搜索词，仍需核对内容。</p>
+    <article v-for="item in topicMatches(report)" :key="item.ref">
+      <header>
+        <label>
+          <input v-model="selection" type="checkbox" :value="item.ref" :disabled="locked" />
+          {{ item.ref }} · {{ names[item.platform] }}
+        </label>
+        <time>{{ item.published_date }}</time>
+      </header>
+      <a :href="item.url" target="_blank" rel="noopener noreferrer">{{ item.title }} <ArrowUpRight :size="14" /></a>
+      <details v-if="item.replies.length">
+        <summary>查看 {{ item.replies.length }} 条评论</summary>
+        <p v-for="reply in item.replies" :key="reply.id"><b>{{ reply.id }}</b><span>{{ reply.text }}</span></p>
+      </details>
+    </article>
+    <details v-if="report.benchmark" class="benchmark">
+      <summary>{{ report.benchmark.channel }} · 频道对标（{{ report.benchmark.videos.length }} 条）</summary>
+      <p v-for="(group, key) in report.benchmark.groups" :key="key">
+        {{ key === 'under_7_min' ? '不足 7 分钟' : '至少 7 分钟' }} · {{ group.count_with_views }} 条有效播放数据 ·
+        {{ group.median_views == null ? '样本不足' : '播放中位数 ' + group.median_views.toLocaleString() }}
+      </p>
+      <article v-for="video in report.benchmark.videos" :key="video.ref">
+        <header>{{ video.ref }} · {{ video.views == null ? '播放量未知' : video.views.toLocaleString() + ' 次播放' }}</header>
+        <a :href="video.url" target="_blank" rel="noopener noreferrer">{{ video.title }} <ArrowUpRight :size="14" /></a>
+      </article>
+    </details>
+  </section>
+  <section v-else class="result" aria-label="采集结果示例">
     <template v-if="task.example">
       <header>
         <b>往期采集实例</b>
@@ -25,6 +72,11 @@ defineProps<{ task: PromptTask }>()
         </div>
       </dl>
       <p><Sparkles :size="15" /><span><strong>AI 建议</strong>{{ task.example.insight }}</span></p>
+      <div v-if="task.example.links" class="references">
+        <a v-for="link in task.example.links" :key="link.url" :href="link.url" target="_blank" rel="noopener noreferrer">
+          {{ link.label }} <ArrowUpRight :size="13" />
+        </a>
+      </div>
       <router-link class="report" :to="task.example.report">
         {{ task.example.report === '/weekly' ? '看小红书爆款周报' : '看跨平台选题样刊' }}
         <ArrowUpRight :size="15" />
@@ -42,6 +94,18 @@ defineProps<{ task: PromptTask }>()
 </template>
 
 <style scoped>
+.live { overflow-wrap:anywhere; }
+.live article,.benchmark { border-top:1px solid var(--mcp-border); margin-top:16px; padding-top:16px; }
+.live label { cursor:pointer; display:inline-flex; align-items:center; gap:7px; min-height:28px; }
+.live input { width:17px; height:17px; accent-color:var(--mcp-accent); }
+.live article a { display:block; margin-top:7px; font-size:15px; line-height:1.55; font-weight:550; }
+.live article a:hover { text-decoration:underline; }
+.live article svg { display:inline; color:var(--tone); }
+.live summary { cursor:pointer; font-size:14px; color:var(--mcp-accent); }
+.live article summary { margin-top:10px; }
+.live p { display:block; margin:8px 0; font-size:13px; }
+.live p b { margin-right:8px; color:var(--tone); }
+.coverage { display:flex; gap:4px 16px; flex-wrap:wrap; color:var(--mcp-ink-2); font-size:13px; }
 .result { min-width:0; border-top:1px solid var(--mcp-border); padding-top:22px; }
 header,dt,.report,p { display:flex; align-items:center; gap:8px; }
 header { flex-wrap:wrap; gap:4px 12px; color:var(--mcp-muted); font-size:13px; }
@@ -58,6 +122,9 @@ h4 a:hover,.report { color:var(--mcp-accent); }
 p { align-items:flex-start; font-size:14px; color:var(--mcp-ink-2); line-height:1.8; margin-top:15px; }
 p svg { flex:none; margin-top:5px; color:var(--tone); }
 p strong { margin-right:8px; font-weight:650; color:var(--mcp-ink); }
+.references { display:flex; flex-wrap:wrap; gap:6px 16px; margin:12px 0 0 23px; font-size:13px; }
+.references a { display:inline-flex; align-items:center; gap:4px; color:var(--mcp-ink-2); }
+.references a:hover { text-decoration:underline; }
 .report { width:fit-content; font-size:13px; font-weight:550; margin:12px 0 0 23px; gap:3px; }
 .report:hover { text-decoration:underline; text-underline-offset:3px; }
 .outputs div { padding:16px 0; line-height:1.65; display:flex; align-items:baseline; gap:14px; font-size:14px; }
